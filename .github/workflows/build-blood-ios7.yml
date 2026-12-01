@@ -284,6 +284,27 @@ jobs:
           sub(C, "\t# The CAMERA's photos go to Photos (iosPhotos.mm, in PLAT_OSX_SOURCES)\nelse()",
                  "\t# iOS 7: the CAMERA's photos are written as PNG files by the rig's stand-in\n\tlist( APPEND GAME_SOURCES ../ios/iosPhotos_rig.cpp )\nelse()")
 
+          # ---------------------------------------------------------------- 32-bit ARM in the arch detection
+          A = "cmake/TargetArch.cmake"
+          sub(A, """            elseif("${osx_arch}" STREQUAL "arm64")
+                          set(osx_arch_arm64 TRUE)
+          """, """            elseif("${osx_arch}" STREQUAL "arm64")
+                          set(osx_arch_arm64 TRUE)
+                      elseif("${osx_arch}" STREQUAL "armv7")
+                          set(osx_arch_armv7 TRUE)
+          """)
+          sub(A, """        if(osx_arch_arm64)
+                      list(APPEND ARCH arm64)
+                  endif()
+          """, """        if(osx_arch_arm64)
+                      list(APPEND ARCH arm64)
+                  endif()
+
+                  if(osx_arch_armv7)
+                      list(APPEND ARCH armv7)
+                  endif()
+          """)
+
           # ---------------------------------------------------------------- thread_local (no TLS before iOS 9)
           for root in ("source", "libraries"):
               for dp, dn, fn in os.walk(root):
@@ -547,7 +568,7 @@ jobs:
 
       - name: Configure Raze (armv7, iOS 7.0, OpenGL ES, no Vulkan)
         run: |
-          set -e
+          set -eo pipefail
           DEPS=$PWD/deps
           cmake -S . -B build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE=$PWD/ci/armv7-ios7.cmake -DCMAKE_BUILD_TYPE=Release \
