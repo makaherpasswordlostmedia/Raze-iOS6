@@ -155,7 +155,13 @@ jobs:
           }
 
           fetch SDL https://github.com/libsdl-org/SDL.git "$SDL_TAG"
-          build SDL -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST=OFF -DSDL_HIDAPI=OFF -DSDL_METAL=OFF -DSDL_VULKAN=OFF
+          # the 9.3 SDK has no AVAudioSession mode:options (iOS 10) and no GCMicroGamepad: the older audio-session call,
+          # and no MFi joystick driver (the game is played with the touch controls on iOS 7)
+          sed -i -E 's/AVAudioSessionCategoryOptionAllowBluetoothA2DP/0/; s/AVAudioSessionCategoryOptionAllowAirPlay/0/; s/\[session setCategory:category mode:mode options:options error:&err\]/[session setCategory:category withOptions:options error:\&err]/' \
+            "$WORK/SDL/src/audio/coreaudio/SDL_coreaudio.m"
+          grep -n "setCategory" "$WORK/SDL/src/audio/coreaudio/SDL_coreaudio.m"
+          build SDL -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST=OFF -DSDL_HIDAPI=OFF -DSDL_METAL=OFF -DSDL_VULKAN=OFF \
+            -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF
 
           fetch openal https://github.com/kcat/openal-soft.git "$OPENAL_TAG"
           notls "$WORK/openal"
