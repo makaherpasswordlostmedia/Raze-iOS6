@@ -144,7 +144,7 @@ jobs:
 
           # no thread-local storage before iOS 9: the libraries get their thread_local removed (one thread uses them)
           notls() { grep -rlE '\bthread_local\b' "$1" --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.c' 2>/dev/null \
-                      | xargs -r sed -i -E 's/\bthread_local\b/\/*tls*\//' || true; }
+                      | xargs -r sed -i -E 's/\bthread_local\b//' || true; }
 
           fetch() { git clone -q --depth 1 -b "$3" "$2" "$WORK/$1"; }
           build() {  # build <name> [cmake options...]
@@ -261,7 +261,7 @@ jobs:
                           p = os.path.join(dp, f)
                           s = rd(p)
                           if re.search(r"\bthread_local\b", s):
-                              wr(p, re.sub(r"\bthread_local\b", "/*tls*/", s))
+                              wr(p, re.sub(r"\bthread_local\b", "", s))
 
           # ---------------------------------------------------------------- OpenGL ES 2.0 only (no ES 3 context is ever asked for)
           V = "source/common/platform/posix/sdl/sdlglvideo.cpp"
