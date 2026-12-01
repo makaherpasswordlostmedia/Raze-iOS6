@@ -189,6 +189,9 @@ jobs:
           fetch vorbis https://github.com/xiph/vorbis.git "$VORBIS_TAG"
           build vorbis -DBUILD_TESTING=OFF "${OGGV[@]}"
           fetch flac https://github.com/xiph/flac.git "$FLAC_TAG"
+          # FLAC's benchmark links -lrt, which iOS does not have
+          sed -i -E 's/^([[:space:]]*)add_subdirectory\(\s*"?microbench"?\s*\)/\1# microbench removed/' "$WORK/flac/CMakeLists.txt"
+          ! grep -n "add_subdirectory.*microbench" "$WORK/flac/CMakeLists.txt"
           build flac -DBUILD_CXXLIBS=OFF -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_DOCS=OFF \
             -DINSTALL_MANPAGES=OFF -DWITH_OGG=ON "${OGGV[@]}"
           fetch opus https://github.com/xiph/opus.git "$OPUS_TAG"
