@@ -160,6 +160,10 @@ jobs:
           sed -i -E 's/AVAudioSessionCategoryOptionAllowBluetoothA2DP/0/; s/AVAudioSessionCategoryOptionAllowAirPlay/0/; s/\[session setCategory:category mode:mode options:options error:&err\]/[session setCategory:category withOptions:options error:\&err]/' \
             "$WORK/SDL/src/audio/coreaudio/SDL_coreaudio.m"
           grep -n "setCategory" "$WORK/SDL/src/audio/coreaudio/SDL_coreaudio.m"
+          # iOS 11 view-controller calls (home indicator, edge gestures) are not in the 9.3 SDK
+          sed -i -E 's/\[viewcontroller setNeedsUpdateOfHomeIndicatorAutoHidden\];/(void)0;/; s/\[viewcontroller setNeedsUpdateOfScreenEdgesDeferringSystemGestures\];/(void)0;/' \
+            "$WORK/SDL/src/video/uikit/SDL_uikitviewcontroller.m"
+          ! grep -n "setNeedsUpdateOf" "$WORK/SDL/src/video/uikit/SDL_uikitviewcontroller.m" | grep -v "^.*- (void)" || true
           # <AvailabilityVersions.h> is not in the 9.3 SDK: the version constants it gives (the SDK says 9.3, so every newer check is false)
           python3 - "$WORK/SDL/src/video/uikit/SDL_uikitappdelegate.m" <<'PY'
           import sys
