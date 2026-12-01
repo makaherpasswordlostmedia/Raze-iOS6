@@ -224,9 +224,17 @@ jobs:
           # built with the same clang / SDK as everything else
           TC="$THEOS/toolchain/linux/iphone/bin"; SDKP="$THEOS/sdks/iPhoneOS9.3.sdk"
           git clone -q --depth 1 -b "${VPX_TAG:-v1.13.1}" https://github.com/webmproject/libvpx.git "$WORK/libvpx"
+          # wrappers with the iOS target baked in: libvpx's configure calls the bare compiler for its link test
+          mkdir -p "$WORK/vpxbin"
+          for t in clang clang++; do
+            w="$WORK/vpxbin/${t/++/xx}"
+            extra=""; [ "$t" = "clang++" ] && extra="-stdlib=libc++"
+            printf '#!/bin/sh\nexec "%s/%s" --target=armv7-apple-ios7.0 -arch armv7 -isysroot "%s" -miphoneos-version-min=7.0 %s "$@"\n' "$TC" "$t" "$SDKP" "$extra" > "$w"
+            chmod +x "$w"
+          done
           (cd "$WORK/libvpx" && \
-            CC="$TC/clang" CXX="$TC/clang++" AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" STRIP="$TC/llvm-strip" NM="$TC/llvm-nm" \
-            LD="$TC/clang --target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0" \
+            CC="$WORK/vpxbin/clang" CXX="$WORK/vpxbin/clangxx" LD="$WORK/vpxbin/clangxx" \
+            AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" STRIP="$TC/llvm-strip" NM="$TC/llvm-nm" \
             ./configure --target=generic-gnu --prefix="$DEPS" \
               --extra-cflags="--target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0 -fno-modules -fno-stack-protector $BS_LLVM_FLAGS" \
               --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-vp8-encoder --disable-vp9-encoder \
