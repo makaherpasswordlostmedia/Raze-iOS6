@@ -225,12 +225,13 @@ jobs:
           TC="$THEOS/toolchain/linux/iphone/bin"; SDKP="$THEOS/sdks/iPhoneOS9.3.sdk"
           git clone -q --depth 1 -b "${VPX_TAG:-v1.13.1}" https://github.com/webmproject/libvpx.git "$WORK/libvpx"
           (cd "$WORK/libvpx" && \
-            CC="$TC/clang" CXX="$TC/clang++" LD="$TC/clang" AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" STRIP="$TC/llvm-strip" NM="$TC/llvm-nm" \
+            CC="$TC/clang" CXX="$TC/clang++" AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" STRIP="$TC/llvm-strip" NM="$TC/llvm-nm" \
+            LD="$TC/clang --target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0" \
             ./configure --target=generic-gnu --prefix="$DEPS" \
               --extra-cflags="--target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0 -fno-modules -fno-stack-protector $BS_LLVM_FLAGS" \
               --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-vp8-encoder --disable-vp9-encoder \
               --disable-shared --enable-static --disable-multithread --disable-runtime-cpu-detect --disable-install-bins --disable-install-srcs \
-            && make -j"$(nproc)" && make install)
+            && make -j"$(nproc)" && make install) || { echo "---- libvpx config.log (tail) ----"; tail -60 "$WORK/libvpx/config.log" 2>/dev/null; exit 1; }
 
           for l in SDL2 SDL2main openal zmusic vpx sndfile vorbisenc vorbis FLAC opus ogg; do test -f "$DEPS/lib/lib$l.a" || { echo "missing lib$l.a"; ls -la "$DEPS/lib"; exit 1; }; done
           ls -la "$DEPS/lib"
