@@ -1,0 +1,670 @@
+name: Blood (Raze) iOS 7 armv7 .ipa + .deb
+
+# One self-contained workflow: put it in .github/workflows/ of the Raze-iOS repository (branch ios).
+# It builds Raze for iOS 7.0, 32-bit (armv7), Blood as the game picked, with the approach of the BStone
+# iOS 7 workflow: Theos' Linux clang, the iPhoneOS 9.3 SDK, deployment target 7.0, no clang modules,
+# the misaligned-access safety flag for ARMv7. Nothing in the repository is changed: the patches are
+# applied to the checkout of the run (ci/patch_raze.py).
+#
+# Result: artifact "Blood-iOS7-armv7" with Blood-iOS7-armv7.ipa and .deb (unsigned / fake-signed with ldid;
+# jailbreak install or re-sign yourself). No game data inside: copy your own Blood files (BLOOD.RFF, SOUNDS.RFF,
+# GUI.RFF, SURFACE.DAT, VOXEL.DAT, TILES0xx.ART...) into the app's Documents (iTunes file sharing).
+# The build log is always uploaded as "Blood-iOS7-buildlog".
+
+on:
+  push:
+  workflow_dispatch: {}
+
+env:
+  THEOS: ${{ github.workspace }}/theos
+  SDL_TAG: release-2.26.5
+  OPENAL_TAG: 1.23.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget gnupg build-essential perl curl ca-certificates zip unzip xz-utils \
+                                  bzip2 git fakeroot make patch python3 python3-pil ninja-build cmake dpkg-dev pkg-config
+
+      - name: Install Theos + iOS cross toolchain
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain/linux/iphone"
+          curl -fsSL \
+            "https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz" \
+            -o /tmp/ios-toolchain.tar.xz
+          tar -xf /tmp/ios-toolchain.tar.xz -C "$THEOS/toolchain"
+          ls "$THEOS/toolchain/linux/iphone/bin" | head -40
+
+      - name: Install iPhoneOS 9.3 SDK
+        run: |
+          mkdir -p "$THEOS/sdks"
+          curl -fsSL -o /tmp/iphoneos9.3.sdk.tbz2 \
+            "https://raw.githubusercontent.com/Sn0wCooder/theos-sdks/master/iPhoneOS9.3.sdk.tbz2"
+          tar -xjf /tmp/iphoneos9.3.sdk.tbz2 -C "$THEOS/sdks"
+          ls "$THEOS/sdks"
+
+      - name: Remove clang module maps (SDK + toolchain)
+        run: |
+          # the module maps of the old SDK and of the toolchain's libc++ don't match this clang
+          find "$THEOS/sdks" "$THEOS/toolchain" \( -name 'module.map' -o -name 'module.modulemap' \) -print -delete | wc -l
+
+      - name: libc++ config (the toolchain ships modern libc++ headers without __config_site)
+        run: |
+          CXXDIR="$THEOS/toolchain/linux/iphone/include/c++/v1"
+          ls "$CXXDIR" | head -5
+          if [ ! -f "$CXXDIR/__config_site" ]; then
+            cat > "$CXXDIR/__config_site" <<'CFG'
+          #ifndef _LIBCPP___CONFIG_SITE
+          #define _LIBCPP___CONFIG_SITE
+          #define _LIBCPP_ABI_VERSION 1
+          #define _LIBCPP_ABI_NAMESPACE __1
+          #define _LIBCPP_HAS_THREAD_API_PTHREAD
+          #define _LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS
+          #define _LIBCPP_DISABLE_AVAILABILITY 1
+          #define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+          #define _LIBCPP_PSTL_BACKEND_SERIAL
+          #define _LIBCPP_PSTL_CPU_BACKEND_SERIAL 1
+          #define _LIBCPP_DISABLE_EXTERN_TEMPLATE
+          #endif
+          CFG
+          fi
+          cat "$CXXDIR/__config_site"
+          "$THEOS/toolchain/linux/iphone/bin/clang++" --version | head -1
+
+      - name: Write the CI files (ci/)
+        run: |
+          mkdir -p ci
+
+          cat > ci/armv7-ios7.cmake <<'CI_EOF_CMAKE'
+          # CMake toolchain: Linux -> iOS 7.0 armv7 with the Theos clang and the iPhoneOS 9.3 SDK
+          set(CMAKE_SYSTEM_NAME iOS)
+          set(CMAKE_SYSTEM_PROCESSOR armv7)
+          set(_TC "$ENV{THEOS}/toolchain/linux/iphone")
+          set(_SDK "$ENV{THEOS}/sdks/iPhoneOS9.3.sdk")
+          set(CMAKE_OSX_SYSROOT "${_SDK}" CACHE PATH "" FORCE)
+          set(CMAKE_OSX_ARCHITECTURES "armv7" CACHE STRING "" FORCE)
+          set(CMAKE_OSX_DEPLOYMENT_TARGET "7.0" CACHE STRING "" FORCE)
+          set(CMAKE_C_COMPILER "${_TC}/bin/clang")
+          set(CMAKE_CXX_COMPILER "${_TC}/bin/clang++")
+          set(CMAKE_AR "${_TC}/bin/llvm-ar" CACHE FILEPATH "" FORCE)
+          set(CMAKE_RANLIB "${_TC}/bin/llvm-ranlib" CACHE FILEPATH "" FORCE)
+          set(CMAKE_LIBTOOL "$ENV{GITHUB_WORKSPACE}/ci/libtool-wrapper.sh" CACHE FILEPATH "" FORCE)
+          set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+
+          # clang modules off (the SDK's and the toolchain's module maps don't match); no aligned new (iOS 11+);
+          # BS_LLVM_FLAGS: "-mllvm -arm-assume-misaligned-load-store" when the probe step found clang accepts it
+          set(_F "--target=armv7-apple-ios7.0 -fno-modules -fno-cxx-modules -fno-aligned-allocation -fno-stack-protector -fno-strict-aliasing -ffunction-sections -fdata-sections -DSTBI_NO_THREAD_LOCALS -Wno-error -Wno-deprecated-declarations -Wno-unknown-warning-option -Wno-unused-command-line-argument $ENV{BS_LLVM_FLAGS}")
+          set(CMAKE_C_FLAGS_INIT "${_F}")
+          set(CMAKE_CXX_FLAGS_INIT "${_F} -stdlib=libc++")
+          set(CMAKE_OBJC_FLAGS_INIT "${_F}")
+          set(CMAKE_EXE_LINKER_FLAGS_INIT "--target=armv7-apple-ios7.0 -stdlib=libc++ -Wl,-dead_strip")
+          CI_EOF_CMAKE
+          cat > ci/libtool-wrapper.sh <<'CI_EOF_LIBTOOL'
+          #!/bin/sh
+          # Stand-in for Apple's `libtool -static [-no_warning_for_no_symbols] -o OUT OBJS...` (CMake's Darwin rules), over llvm-ar
+          OUT=""; OBJS=""
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -static|-no_warning_for_no_symbols) ;;
+              -o) shift; OUT="$1" ;;
+              *) OBJS="$OBJS $1" ;;
+            esac
+            shift
+          done
+          rm -f "$OUT"
+          # shellcheck disable=SC2086
+          "$THEOS/toolchain/linux/iphone/bin/llvm-ar" crs "$OUT" $OBJS
+          CI_EOF_LIBTOOL
+          chmod +x ci/libtool-wrapper.sh
+          cat > ci/deps.sh <<'CI_EOF_DEPS'
+          #!/bin/bash
+          # Static armv7 / iOS 7.0 libraries for Raze: SDL2, OpenAL Soft (CoreAudio), Ogg/Vorbis/FLAC/Opus, libsndfile, ZMusic.
+          # (no libvpx: Raze builds without it, the cutscene videos of some games are skipped)
+          set -ex
+          DEPS="$1"
+          : "${SDL_TAG:=release-2.26.5}" "${OPENAL_TAG:=1.23.1}" "${ZMUSIC_SHA:=d3b730795784bff3f97571446101c57c1c6ac9bc}"
+          : "${OGG_TAG:=v1.3.5}" "${VORBIS_TAG:=v1.3.7}" "${FLAC_TAG:=1.4.3}" "${OPUS_TAG:=v1.5.2}" "${SNDFILE_TAG:=1.2.2}"
+          REPO="$(cd "$(dirname "$0")/.." && pwd)"
+          WORK=/tmp/deps-src
+          rm -rf "$WORK"; mkdir -p "$WORK" "$DEPS"
+          FLAGS=(-G Ninja -DCMAKE_TOOLCHAIN_FILE="$REPO/ci/armv7-ios7.cmake" -DCMAKE_BUILD_TYPE=Release
+                 -DCMAKE_INSTALL_PREFIX="$DEPS" -DBUILD_SHARED_LIBS=OFF -DCMAKE_PREFIX_PATH="$DEPS"
+                 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH
+                 -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH)
+
+          # no thread-local storage before iOS 9: the libraries get their thread_local removed (one thread uses them)
+          notls() { grep -rlE '\bthread_local\b' "$1" --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.c' 2>/dev/null \
+                      | xargs -r sed -i -E 's/\bthread_local\b//' || true; }
+
+          fetch() { git clone -q --depth 1 -b "$3" "$2" "$WORK/$1"; }
+          build() {  # build <name> [cmake options...]
+            local n=$1; shift
+            cmake -S "$WORK/$n" -B "$WORK/$n/build" "${FLAGS[@]}" "$@"
+            cmake --build "$WORK/$n/build"
+            cmake --install "$WORK/$n/build"
+          }
+
+          fetch SDL https://github.com/libsdl-org/SDL.git "$SDL_TAG"
+          # the 9.3 SDK has no AVAudioSession mode:options (iOS 10) and no GCMicroGamepad: the older audio-session call,
+          # and no MFi joystick driver (the game is played with the touch controls on iOS 7)
+          sed -i -E 's/AVAudioSessionCategoryOptionAllowBluetoothA2DP/0/; s/AVAudioSessionCategoryOptionAllowAirPlay/0/; s/\[session setCategory:category mode:mode options:options error:&err\]/[session setCategory:category withOptions:options error:\&err]/' \
+            "$WORK/SDL/src/audio/coreaudio/SDL_coreaudio.m"
+          grep -n "setCategory" "$WORK/SDL/src/audio/coreaudio/SDL_coreaudio.m"
+          # iOS 11 view-controller calls (home indicator, edge gestures) are not in the 9.3 SDK
+          sed -i -E 's/\[viewcontroller setNeedsUpdateOfHomeIndicatorAutoHidden\];/(void)0;/; s/\[viewcontroller setNeedsUpdateOfScreenEdgesDeferringSystemGestures\];/(void)0;/' \
+            "$WORK/SDL/src/video/uikit/SDL_uikitviewcontroller.m"
+          ! grep -n "setNeedsUpdateOf" "$WORK/SDL/src/video/uikit/SDL_uikitviewcontroller.m" | grep -v "^.*- (void)" || true
+          # <AvailabilityVersions.h> is not in the 9.3 SDK: the version constants it gives (the SDK says 9.3, so every newer check is false)
+          python3 - "$WORK/SDL/src/video/uikit/SDL_uikitappdelegate.m" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          assert s.count("#include <AvailabilityVersions.h>") == 1
+          defs = "".join(f"#ifndef __IPHONE_{a}_{b}\n#define __IPHONE_{a}_{b} {a}{b:02d}00\n#endif\n"
+                         for a, b in [(10,0),(10,3),(11,0),(12,0),(13,0),(14,0),(15,0),(16,0),(17,0)])
+          open(p, "w").write(s.replace("#include <AvailabilityVersions.h>", defs))
+          PY
+          build SDL -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST=OFF -DSDL_HIDAPI=OFF -DSDL_METAL=OFF -DSDL_VULKAN=OFF \
+            -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF
+
+          fetch openal https://github.com/kcat/openal-soft.git "$OPENAL_TAG"
+          notls "$WORK/openal"
+          build openal -DLIBTYPE=STATIC -DALSOFT_UTILS=OFF -DALSOFT_EXAMPLES=OFF -DALSOFT_TESTS=OFF \
+            -DALSOFT_INSTALL_CONFIG=OFF -DALSOFT_INSTALL_HRTF_DATA=OFF -DALSOFT_INSTALL_AMBDEC_PRESETS=OFF \
+            -DALSOFT_BACKEND_COREAUDIO=ON -DALSOFT_REQUIRE_COREAUDIO=ON -DALSOFT_RTKIT=OFF
+
+          OGGV=(-DOGG_INCLUDE_DIR="$DEPS/include" -DOGG_LIBRARY="$DEPS/lib/libogg.a")
+          fetch ogg https://github.com/xiph/ogg.git "$OGG_TAG"
+          build ogg -DINSTALL_DOCS=OFF -DBUILD_TESTING=OFF
+          fetch vorbis https://github.com/xiph/vorbis.git "$VORBIS_TAG"
+          build vorbis -DBUILD_TESTING=OFF "${OGGV[@]}"
+          fetch flac https://github.com/xiph/flac.git "$FLAC_TAG"
+          # FLAC's benchmark links -lrt, which iOS does not have
+          sed -i -E 's/^([[:space:]]*)add_subdirectory\(\s*"?microbench"?\s*\)/\1# microbench removed/' "$WORK/flac/CMakeLists.txt"
+          ! grep -n "add_subdirectory.*microbench" "$WORK/flac/CMakeLists.txt"
+          build flac -DBUILD_CXXLIBS=OFF -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_DOCS=OFF \
+            -DINSTALL_MANPAGES=OFF -DWITH_OGG=ON "${OGGV[@]}"
+          fetch opus https://github.com/xiph/opus.git "$OPUS_TAG"
+          build opus -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_DISABLE_INTRINSICS=ON
+          fetch sndfile https://github.com/libsndfile/libsndfile.git "$SNDFILE_TAG"
+          build sndfile -DBUILD_PROGRAMS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_REGTEST=OFF -DENABLE_CPACK=OFF \
+            -DENABLE_MPEG=OFF -DINSTALL_MANPAGES=OFF -DENABLE_EXTERNAL_LIBS=ON "${OGGV[@]}" \
+            -DVorbis_Vorbis_INCLUDE_DIR="$DEPS/include" -DVorbis_Enc_INCLUDE_DIR="$DEPS/include" \
+            -DVorbis_File_INCLUDE_DIR="$DEPS/include" -DVorbis_Vorbis_LIBRARY="$DEPS/lib/libvorbis.a" \
+            -DVorbis_Enc_LIBRARY="$DEPS/lib/libvorbisenc.a" -DVorbis_File_LIBRARY="$DEPS/lib/libvorbisfile.a" \
+            -DFLAC_INCLUDE_DIR="$DEPS/include" -DFLAC_LIBRARY="$DEPS/lib/libFLAC.a" \
+            -DOPUS_INCLUDE_DIR="$DEPS/include" -DOPUS_LIBRARY="$DEPS/lib/libopus.a"
+          grep -q "define HAVE_EXTERNAL_XIPH_LIBS 1" "$WORK/sndfile/build/src/config.h"
+
+          git clone -q https://github.com/ZDoom/ZMusic.git "$WORK/zmusic"
+          git -C "$WORK/zmusic" checkout -q "$ZMUSIC_SHA"
+          python3 "$REPO/ios/zmusic_ios.py" "$WORK/zmusic"
+          notls "$WORK/zmusic"
+          # stricmp/strnicmp are Windows names: the POSIX ones instead
+          grep -rlE '\b(stricmp|strnicmp)\b' "$WORK/zmusic" --include='*.c' --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.inc' \
+            | xargs -r sed -i -E 's/\bstricmp\b/strcasecmp/g; s/\bstrnicmp\b/strncasecmp/g'
+          # itoa() is not standard C and iOS' libc has none: the dumb module gets its own
+          grep -rlE '\bitoa\(' "$WORK/zmusic/thirdparty" --include='*.c' --include='*.h' --include='*.inc' | while read -r f; do
+            printf '#include <stdio.h>\nstatic inline char *itoa_compat(int v, char *s, int r) { (void)r; sprintf(s, "%%d", v); return s; }\n#define itoa itoa_compat\n' | cat - "$f" > "$f.new" && mv "$f.new" "$f"
+          done
+          build zmusic -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON -DDYN_SNDFILE=OFF -DDYN_MPG123=OFF \
+            -DCMAKE_DISABLE_FIND_PACKAGE_MPG123=ON -DSNDFILE_INCLUDE_DIR="$DEPS/include" -DSNDFILE_LIBRARY="$DEPS/lib/libsndfile.a"
+
+          # libvpx (VP8/VP9 decoder for the cutscene videos: Raze needs it to compile). Plain C, no assembly (generic target),
+          # built with the same clang / SDK as everything else
+          TC="$THEOS/toolchain/linux/iphone/bin"; SDKP="$THEOS/sdks/iPhoneOS9.3.sdk"
+          git clone -q --depth 1 -b "${VPX_TAG:-v1.13.1}" https://github.com/webmproject/libvpx.git "$WORK/libvpx"
+          (cd "$WORK/libvpx" && \
+            CC="$TC/clang --target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0" \
+            CXX="$TC/clang++ --target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0 -stdlib=libc++" \
+            LD="$TC/clang --target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0" \
+            AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" STRIP="$TC/llvm-strip" NM="$TC/llvm-nm" \
+            ./configure --target=generic-gnu --prefix="$DEPS" \
+              --extra-cflags="--target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0 -fno-modules -fno-stack-protector $BS_LLVM_FLAGS" \
+              --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-vp8-encoder --disable-vp9-encoder \
+              --disable-shared --enable-static --disable-multithread --disable-runtime-cpu-detect --disable-install-bins --disable-install-srcs \
+            && make -j"$(nproc)" && make install) || { echo "---- libvpx config.log (tail) ----"; tail -60 "$WORK/libvpx/config.log" 2>/dev/null; exit 1; }
+
+          for l in SDL2 SDL2main openal zmusic vpx sndfile vorbisenc vorbis FLAC opus ogg; do test -f "$DEPS/lib/lib$l.a" || { echo "missing lib$l.a"; ls -la "$DEPS/lib"; exit 1; }; done
+          ls -la "$DEPS/lib"
+          CI_EOF_DEPS
+          chmod +x ci/deps.sh
+          cat > ci/patch_raze.py <<'CI_EOF_PATCH'
+          #!/usr/bin/env python3
+          """Patches the Raze-iOS tree (run in its root) so it builds for iOS 7.0 / armv7 with the iPhoneOS 9.3 SDK.
+          Every replacement must match exactly once, or the script stops (the source moved on)."""
+          import os, re, sys
+
+          def rd(p):
+              with open(p, encoding="utf-8", errors="surrogateescape") as f: return f.read()
+          def wr(p, s):
+              with open(p, "w", encoding="utf-8", errors="surrogateescape") as f: f.write(s)
+
+          def sub(path, old, new, count=1):
+              s = rd(path)
+              n = s.count(old)
+              if n != count:
+                  sys.exit(f"PATCH FAILED {path}: expected {count} x {old[:70]!r}, found {n}")
+              wr(path, s.replace(old, new))
+
+          def rsub(path, pattern, new, count=1, flags=re.S):
+              s = rd(path)
+              s2, n = re.subn(pattern, new, s, flags=flags)
+              if n != count:
+                  sys.exit(f"PATCH FAILED {path}: expected {count} x /{pattern[:70]}/, found {n}")
+              wr(path, s2)
+
+          # ---------------------------------------------------------------- CMake
+          C = "source/CMakeLists.txt"
+          # frameworks that exist in the 9.3 SDK and on iOS 7 (no Metal, CoreHaptics, Photos, UserNotifications)
+          sub(C, "AVFoundation AudioToolbox CoreAudio CoreMotion GameController Metal CoreHaptics CoreBluetooth\n\t\tPhotos ImageIO UserNotifications )",
+                 "AVFoundation AudioToolbox CoreAudio CoreMotion GameController CoreBluetooth\n\t\tImageIO )")
+          # the icon scaling uses sips (macOS only); the workflow makes the icons itself
+          rsub(C, r"\tadd_custom_command\( TARGET \$\{PROJECT_NAME\} POST_BUILD\n\t\tCOMMAND sips.*?VERBATIM \)\n", "")
+          # photos: the file-writing camera stand-in instead of Photos.framework (iOS 8+)
+          sub(C, "\t\t\t\t../ios/i_ios.mm\n\t\t\t\t../ios/IOSPicker.mm\n\t\t\t\t../ios/iosPhotos.mm )",
+                 "\t\t\t\t../ios/i_ios.mm\n\t\t\t\t../ios/IOSPicker.mm\n\t\t\t\t../ios/ios7_shims.mm )")
+          sub(C, "\t\tset_source_files_properties( ../ios/iosPhotos.mm PROPERTIES COMPILE_FLAGS -fobjc-arc )\n", "")
+          sub(C, "\t# The CAMERA's photos go to Photos (iosPhotos.mm, in PLAT_OSX_SOURCES)\nelse()",
+                 "\t# iOS 7: the CAMERA's photos are written as PNG files by the rig's stand-in\n\tlist( APPEND GAME_SOURCES ../ios/iosPhotos_rig.cpp )\nelse()")
+
+          # ---------------------------------------------------------------- thread_local (no TLS before iOS 9)
+          for root in ("source", "libraries"):
+              for dp, dn, fn in os.walk(root):
+                  for f in fn:
+                      if f.endswith((".h", ".hpp", ".cpp", ".c", ".cc", ".mm", ".m")):
+                          p = os.path.join(dp, f)
+                          s = rd(p)
+                          if re.search(r"\bthread_local\b", s):
+                              wr(p, re.sub(r"\bthread_local\b", "", s))
+
+          # ---------------------------------------------------------------- OpenGL ES 2.0 only (no ES 3 context is ever asked for)
+          V = "source/common/platform/posix/sdl/sdlglvideo.cpp"
+          sub(V, "#if defined(RAZE_IOS) || defined(RAZE_GLES_RIG)\n\t\t\t// iOS and the Linux rig: an ES 3.0 context",
+                 "#if defined(RAZE_IOS)\n\t\t\tSDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2); // iOS 7 build: OpenGL ES 2.0 only\n#elif defined(RAZE_GLES_RIG)\n\t\t\t// the Linux rig: an ES 3.0 context")
+          G = "source/common/rendering/gles/gles_system.cpp"
+          sub(G, "\t\tgles.useMappedBuffers = gles_use_mapped_buffer;\n",
+                 "\t\tgles.useMappedBuffers = gles_use_mapped_buffer;\n\t\tif (glVersion < 3.0) gles.useMappedBuffers = false; // OpenGL ES 2.0: no glMapBufferRange\n")
+
+          # ---------------------------------------------------------------- IOSPicker: Blood only, no UI, no notifications
+          wr("ios/IOSPicker.mm", r'''// iOS 7 build: the picker without UI. The game picked is Blood (or the first game found).
+          #include <string.h>
+          #include <stdlib.h>
+          #include "IOSPicker.h"
+          static IOSPickEntry s_e[64];
+          static int s_n = 0;
+          extern "C" {
+          void IOSPicker_SetEntries(const IOSPickEntry* a, int n, int iLast)
+          {
+          	(void)iLast;
+          	s_n = n > 64 ? 64 : n;
+          	for (int i = 0; i < s_n; i++)
+          	{
+          		s_e[i] = a[i];
+          		s_e[i].name = strdup(a[i].name ? a[i].name : "");
+          		s_e[i].file = strdup(a[i].file ? a[i].file : "");
+          	}
+          }
+          int IOSPicker_TakeNext(void) { return -1; }
+          int IOSPicker_StartsWithLan(void) { return 0; }
+          int IOSPicker_Run(int bLan)
+          {
+          	(void)bLan;
+          	for (int i = 0; i < s_n; i++) if (!s_e[i].bAddon && strstr(s_e[i].name, "Blood")) return i;
+          	for (int i = 0; i < s_n; i++) if (strstr(s_e[i].name, "Blood")) return i;
+          	return s_n > 0 ? 0 : -1;
+          }
+          void IOSPicker_Close(void) {}
+          void IOSPicker_Show(int bLan) { (void)bLan; }
+          void IOSPicker_PresentSwitch(void (*pfnDone)(int bPicked)) { if (pfnDone) pfnDone(0); }
+          }
+          ''')
+
+          # ---------------------------------------------------------------- i_ios.mm
+          I = "ios/i_ios.mm"
+          s = rd(I)
+          a = s.index("static UIViewController* TopViewController()")
+          b = s.index("void Mac_I_FatalError(const char* errortext)")
+          new_block = r'''// ---- iOS 7 build: UIAlertView, no scenes, no LAN questions; the game picked is Blood
+          @interface IOS7AlertDelegate : NSObject <UIAlertViewDelegate> { @public BOOL done; }
+          @end
+          @implementation IOS7AlertDelegate
+          - (void)alertView:(UIAlertView*)alertView clickedButtonAtIndex:(NSInteger)buttonIndex { done = YES; }
+          @end
+
+          static void IOS7_Alert(NSString* title, NSString* message)
+          {
+          	IOS7AlertDelegate* d = [[IOS7AlertDelegate alloc] init];
+          	UIAlertView* a = [[UIAlertView alloc] initWithTitle:title message:message delegate:d
+          		cancelButtonTitle:@"Exit" otherButtonTitles:nil];
+          	[a show];
+          	while (!d->done) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+          }
+
+          extern "C" int IOS_HasLanGames(const char* const* names, int count) { (void)names; (void)count; return 0; }
+
+          int I_PickIWad_Cocoa(WadStuff* wads, int numwads, bool showwin, int defaultiwad)
+          {
+          	if (!showwin) return defaultiwad;
+          	for (int i = 0; i < numwads; i++)
+          		if (strstr(wads[i].Name.GetChars(), "Blood")) return i;
+          	return numwads > 0 ? 0 : -1;
+          }
+
+          bool I_NetWaitTick(const char* message, int pos, int max) { (void)message; (void)pos; (void)max; return true; }
+
+          '''
+          s = s[:a] + new_block + s[b:]
+          wr(I, s)
+          rsub(I, r"\tUIAlertController\* alert = \[UIAlertController alertControllerWithTitle:@\"Raze: fatal error\"\n.*?RunAlert\(alert, @\[ @\"Exit\" \], 0\);\n",
+                  "\tIOS7_Alert(@\"Raze: fatal error\", text);\n")
+          rsub(I, r"\t\[\[AVAudioSession sharedInstance\] setCategory:AVAudioSessionCategoryPlayback mode:.*?\n\t\toptions:0 error:nil\];\n",
+                  "\t[[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];\n")
+          rsub(I, r"\tUIWindowScene\* windowScene = nil;\n.*?\t\tw\.frame = windowScene\.coordinateSpace\.bounds;\n\t\}\n", "")
+          sub(I, "extern uint64_t iosVkAcquireNs, iosVkGpuWaitNs; // (Vulkan: vk_commandbuffer.cpp)",
+                 "uint64_t iosVkAcquireNs = 0, iosVkGpuWaitNs = 0; // (no Vulkan in this build)")
+          left = [n for n in ("UIAlertController", "UIWindowScene", "UIScene", "RunAlert", "TopViewController") if n in rd(I)]
+          if left: sys.exit(f"PATCH FAILED {I}: still mentions {left}")
+
+          # ---------------------------------------------------------------- IOSTouch.m
+          T = "ios/IOSTouch.m"
+          sub(T, "#include <os/lock.h>\n", '''#include <pthread.h>
+          typedef pthread_mutex_t os_unfair_lock; // iOS 7: no os_unfair_lock
+          #define OS_UNFAIR_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+          #define os_unfair_lock_lock(p) pthread_mutex_lock(p)
+          #define os_unfair_lock_unlock(p) pthread_mutex_unlock(p)
+          ''')
+          sub(T, '#include "SDL_syswm.h"\n#else', '''#include "SDL_syswm.h"
+          // iOS 7: no haptic generators; the same calls, doing nothing
+          @interface IOS7Impact : NSObject
+          - (instancetype)initWithStyle:(NSInteger)style;
+          - (void)impactOccurred;
+          - (void)prepare;
+          @end
+          @implementation IOS7Impact
+          - (instancetype)initWithStyle:(NSInteger)style { return [super init]; }
+          - (void)impactOccurred {}
+          - (void)prepare {}
+          @end
+          @interface IOS7Selection : NSObject
+          - (void)selectionChanged;
+          - (void)prepare;
+          @end
+          @implementation IOS7Selection
+          - (void)selectionChanged {}
+          - (void)prepare {}
+          @end
+          #define UISelectionFeedbackGenerator IOS7Selection
+          #define UIImpactFeedbackGenerator IOS7Impact
+          #define UIImpactFeedbackStyleLight 0
+          #define UIImpactFeedbackStyleMedium 1
+          #else''')
+          rsub(T, r"  UIWindowScene \*scene = v\.window\.windowScene;\n  if \(scene\) \{\n.*?\n  \}\n", "  (void)v;\n")
+          sub(T, "self.safeAreaInsets", "UIEdgeInsetsZero", 2)
+          sub(T, "host.safeAreaInsets", "UIEdgeInsetsZero")
+          rsub(T, r"  const float f = \(float\)_iMaxFps;\n  frameRateLink\.preferredFrameRateRange.*?  fflush\(stdout\);\n\}", "  (void)_iMaxFps; // iOS 7: the screen runs at 60\n}")
+          rsub(T, r"\[UIFont systemFontOfSize:([^\]]+?) weight:UIFontWeight\w+\]", r"[UIFont boldSystemFontOfSize:\1]", count=5)
+          # SF Symbols (iOS 13): the text fallbacks the code already has
+          rsub(T, r"static void IOSTouch_SetSymbol\(UILabel \*l, NSString \*name, CGFloat size, NSString \*fallback\)\n\{\n.*?\n\}\n",
+                  "static void IOSTouch_SetSymbol(UILabel *l, NSString *name, CGFloat size, NSString *fallback)\n{\n  (void)name; (void)size;\n  l.text = fallback;\n}\n")
+          rsub(T, r"    UIImageSymbolConfiguration \*cfg = \[UIImageSymbolConfiguration configurationWithPointSize:14.*?      aButtonViews\[BTN_TRAYKEYS\]\.text = @\"TYPE\";\n    \}\n",
+                  "    aButtonViews[BTN_TRAYKEYS].text = @\"TYPE\";\n")
+          rsub(T, r"  UIImageSymbolConfiguration \*cfg = \[UIImageSymbolConfiguration configurationWithPointSize:15.*?  else \[levelClose setTitle:@\"X\" forState:UIControlStateNormal\];\n",
+                  "  [levelClose setTitle:@\"X\" forState:UIControlStateNormal];\n")
+          # coalesced touches are iOS 9
+          sub(T, "for (UITouch *c in [event coalescedTouchesForTouch:t]) {",
+                 "for (UITouch *c in ([event respondsToSelector:@selector(coalescedTouchesForTouch:)] ? [event coalescedTouchesForTouch:t] : @[t])) {")
+          # monospacedDigitSystemFont (iOS 9)
+          rsub(T, r"\[UIFont monospacedDigitSystemFontOfSize:(.+?) weight:UIFontWeight\w+\]", r"[UIFont boldSystemFontOfSize:\1]", count=3)
+          left = [n for n in ("UIWindowScene", "safeAreaInsets", "preferredFrameRateRange", "maximumFramesPerSecond", "lowPowerMode", "systemImageNamed", "UIImageSymbol", "monospacedDigit") if n in rd(T)]
+          if left: sys.exit(f"PATCH FAILED {T}: still mentions {left}")
+
+          # ---------------------------------------------------------------- shims (C++ runtime of an old iOS)
+          wr("ios/ios7_shims.mm", r'''// iOS 7 shims (the toolchain's modern libc++ headers over iOS 7's old libc++.dylib; SDL2 built with newer @available checks)
+          #import <UIKit/UIKit.h>
+          #include <fstream>
+
+          // <fstream> declares these as extern templates the iOS 7 dylib doesn't export: instantiate them here
+          template class std::basic_filebuf<char>;
+          template class std::basic_ifstream<char>;
+          template class std::basic_ofstream<char>;
+
+          // clang's @available(...) calls this builtin (compiler-rt, absent from this toolchain): answer with the real OS version
+          extern "C" int32_t __isPlatformVersionAtLeast(int32_t platform, int32_t major, int32_t minor, int32_t subminor)
+          {
+          	(void)platform;
+          	NSArray* parts = [[[UIDevice currentDevice] systemVersion] componentsSeparatedByString:@"."];
+          	int32_t rM = parts.count > 0 ? [parts[0] intValue] : 0;
+          	int32_t rm = parts.count > 1 ? [parts[1] intValue] : 0;
+          	int32_t rs = parts.count > 2 ? [parts[2] intValue] : 0;
+          	if (rM != major) return rM > major;
+          	if (rm != minor) return rm > minor;
+          	return rs >= subminor;
+          }
+          ''')
+          print("patch_raze.py: all patches applied")
+          CI_EOF_PATCH
+          cat > ci/Info.plist <<'CI_EOF_PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleIdentifier</key><string>io.github.sithewok13.raze.ios7</string>
+          	<key>CFBundleName</key><string>Blood</string>
+          	<key>CFBundleDisplayName</key><string>Blood</string>
+          	<key>CFBundleExecutable</key><string>Raze</string>
+          	<key>CFBundleVersion</key><string>__BUILD__</string>
+          	<key>CFBundleShortVersionString</key><string>0.1.__BUILD__</string>
+          	<key>CFBundlePackageType</key><string>APPL</string>
+          	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          	<key>MinimumOSVersion</key><string>7.0</string>
+          	<key>LSRequiresIPhoneOS</key><true/>
+          	<key>UIRequiredDeviceCapabilities</key><array><string>armv7</string><string>opengles-2</string></array>
+          	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+          	<key>UIStatusBarHidden</key><true/>
+          	<key>UIViewControllerBasedStatusBarAppearance</key><false/>
+          	<key>UIRequiresFullScreen</key><true/>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationLandscapeLeft</string></array>
+          	<key>UISupportedInterfaceOrientations~ipad</key>
+          	<array><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationLandscapeLeft</string></array>
+          	<key>UIFileSharingEnabled</key><true/>
+          	<key>UIPrerenderedIcon</key><true/>
+          	<key>CFBundleIconFiles</key>
+          	<array><string>AppIcon57.png</string><string>AppIcon57@2x.png</string><string>AppIcon60@2x.png</string><string>AppIcon72.png</string><string>AppIcon72@2x.png</string><string>AppIcon76.png</string><string>AppIcon76@2x.png</string></array>
+          </dict>
+          </plist>
+          CI_EOF_PLIST
+
+      - name: Probe misaligned-access safety flag (ARMv7 strd/ldrd/ldm/stm fault on unaligned addresses)
+        run: |
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$PATH"
+          cat > /tmp/probe.c <<'PROBE'
+          typedef unsigned short u16;
+          typedef int i32;
+          struct F { u16 c; i32 a; i32 b; };
+          void st(char* p, u16 c, i32 a, i32 b) { struct F f; f.c = c; f.a = a; f.b = b; *(struct F*)p = f; }
+          PROBE
+          FLAGS=""
+          if clang --target=armv7-apple-ios7.0 -O2 -mllvm -arm-assume-misaligned-load-store -S -o /tmp/probe.s /tmp/probe.c 2>/tmp/probe_err.txt; then
+            if grep -E "strd|ldrd|stm|ldm" /tmp/probe.s; then echo "WARNING: still emits paired accesses"; else echo "no strd/ldrd/stm/ldm: OK"; fi
+            FLAGS="-mllvm -arm-assume-misaligned-load-store"
+          else
+            echo "flag NOT accepted by this clang, building without it:"; cat /tmp/probe_err.txt
+          fi
+          echo "BS_LLVM_FLAGS=$FLAGS" | tee -a "$GITHUB_ENV"
+
+      - name: Restore armv7 dependencies
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: deps
+          key: blood-ios7-deps-${{ env.SDL_TAG }}-${{ env.OPENAL_TAG }}-${{ hashFiles('.github/workflows/build-blood-ios7.yml', 'ios/zmusic_ios.py') }}
+
+      - name: Build SDL2, OpenAL Soft, Ogg/Vorbis/FLAC/Opus, libsndfile, ZMusic for armv7 / iOS 7
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: ci/deps.sh "$PWD/deps" 2>&1 | tee deps.log | grep -E "error|Error|FAILED|CMake Error|^\+ (cmake|git) " | tail -80; test "${PIPESTATUS[0]}" = 0 || { tail -60 deps.log | cut -c1-300; exit 1; }
+
+      - name: Save armv7 dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Patch Raze for iOS 7 (ci/patch_raze.py)
+        run: python3 ci/patch_raze.py
+
+      - name: Build host tools (zipdir, lemon, re2c - they run on this machine)
+        run: |
+          set -e
+          DEPS=$PWD/deps
+          # only the tools are built; the game's libraries just have to be found for the configure step
+          cmake -S . -B host -G Ninja -DCMAKE_BUILD_TYPE=Release -DFORCE_INTERNAL_BZIP2=ON -DNO_GTK=ON -DNO_OPENAL=ON \
+            -DHAVE_VULKAN=OFF -DVPX_INCLUDE_DIR=$DEPS/include -DVPX_LIBRARIES=$DEPS/lib/libvpx.a \
+            -DZMUSIC_INCLUDE_DIR=$DEPS/include -DZMUSIC_LIBRARIES=$DEPS/lib/libzmusic.a \
+            -DSDL2_INCLUDE_DIR=$DEPS/include/SDL2 -DSDL2_LIBRARY=$DEPS/lib/libSDL2.a \
+            > host-configure.log 2>&1 || { tail -40 host-configure.log; exit 1; }
+          cmake --build host --target zipdir lemon re2c
+          test -f host/ImportExecutables.cmake
+
+      - name: Configure Raze (armv7, iOS 7.0, OpenGL ES, no Vulkan)
+        run: |
+          set -e
+          DEPS=$PWD/deps
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=$PWD/ci/armv7-ios7.cmake -DCMAKE_BUILD_TYPE=Release \
+            -DIMPORT_EXECUTABLES=$PWD/host/ImportExecutables.cmake \
+            -DHAVE_VULKAN=OFF -DHAVE_GLES2=ON -DNO_GTK=ON -DFORCE_INTERNAL_BZIP2=ON \
+            -DVPX_INCLUDE_DIR=$DEPS/include -DVPX_LIBRARIES=$DEPS/lib/libvpx.a -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DSDL2_INCLUDE_DIR=$DEPS/include/SDL2 \
+            "-DSDL2_LIBRARY=$DEPS/lib/libSDL2main.a;$DEPS/lib/libSDL2.a" \
+            -DOPENAL_INCLUDE_DIR=$DEPS/include/AL -DOPENAL_LIBRARY=$DEPS/lib/libopenal.a \
+            -DZMUSIC_INCLUDE_DIR=$DEPS/include \
+            "-DZMUSIC_LIBRARIES=$DEPS/lib/libzmusic.a;$DEPS/lib/libsndfile.a;$DEPS/lib/libvorbisenc.a;$DEPS/lib/libvorbis.a;$DEPS/lib/libFLAC.a;$DEPS/lib/libopus.a;$DEPS/lib/libogg.a" \
+            -DRAZE_IOS_VERSION=0.1.${{ github.run_number }} 2>&1 | tee configure.log | tail -40
+
+      - name: Build
+        run: |
+          cmake --build build -- -k 0 > build.log 2>&1 || {
+            grep -E "error:|FAILED:|undefined symbol|ld: " build.log | head -150 | cut -c1-400
+            echo "----- end of the build log -----"
+            tail -60 build.log | cut -c1-400
+            echo "::error::Build failed (download the Blood-iOS7-buildlog artifact for the whole log)"
+            exit 1
+          }
+          tail -3 build.log
+
+      - name: Upload the build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Blood-iOS7-buildlog
+          path: |
+            deps.log
+            host-configure.log
+            configure.log
+            build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Package .app, .ipa and .deb
+        run: |
+          set -e
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
+          APP=$(find build -maxdepth 3 -name "*.app" -type d | head -1)
+          echo "App bundle: $APP"; ls -la "$APP"
+          test -f "$APP/raze.pk3"
+          # Info.plist for iOS 7 (the CMake one is for iOS 15)
+          sed "s/__BUILD__/${{ github.run_number }}/g" ci/Info.plist > "$APP/Info.plist"
+          # home-screen icons
+          python3 - "$APP" <<'ICONS'
+          import sys
+          from PIL import Image
+          app = sys.argv[1]
+          im = Image.open("ios/AppIcon-1024.png").convert("RGBA")
+          for name, px in (("AppIcon57", 57), ("AppIcon57@2x", 114), ("AppIcon60@2x", 120), ("AppIcon72", 72),
+                           ("AppIcon72@2x", 144), ("AppIcon76", 76), ("AppIcon76@2x", 152)):
+              im.resize((px, px), Image.LANCZOS).save(f"{app}/{name}.png")
+          ICONS
+          # no game data in the app
+          BAD=$(cd "$APP" && find . -type f | grep -iE '\.(grp|rff|art|map|dat|con|rts|dmo|voc|mid|ogg|flac|wav|smk|kvx|zip|7z|exe)$' || true)
+          [ -z "$BAD" ] || { echo "$BAD"; echo "::error::Game files in the app: they must never be bundled."; exit 1; }
+          # deployment target must be iOS 7.0 and the binary 32-bit ARM
+          BIN="$APP/Raze"
+          file "$BIN"
+          OT="$(command -v llvm-otool || command -v otool || true)"
+          if [ -n "$OT" ]; then
+            "$OT" -l "$BIN" > /tmp/lc.txt
+            grep -A3 LC_VERSION_MIN_IPHONEOS /tmp/lc.txt || true
+            grep -q LC_VERSION_MIN_IPHONEOS /tmp/lc.txt || { echo "::error::missing LC_VERSION_MIN_IPHONEOS"; exit 1; }
+            ! grep -q LC_BUILD_VERSION /tmp/lc.txt || { echo "::error::LC_BUILD_VERSION: iOS 7's dyld cannot load it"; exit 1; }
+            grep -A3 LC_VERSION_MIN_IPHONEOS /tmp/lc.txt | grep -q "version 7.0" || { echo "::error::deployment target is not 7.0"; exit 1; }
+            echo "dylibs the binary needs:"; "$OT" -L "$BIN" | tail -n +2 | head -40
+          fi
+          # fake signature (jailbreak installs need one)
+          cat > /tmp/ent.plist <<'ENT'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>platform-application</key><true/><key>get-task-allow</key><true/></dict></plist>
+          ENT
+          if command -v ldid >/dev/null; then ldid -S/tmp/ent.plist "$BIN"; else echo "::warning::no ldid found: the binary is unsigned"; fi
+          mkdir -p out
+          # .ipa
+          rm -rf ipa && mkdir -p ipa/Payload && cp -a "$APP" ipa/Payload/Raze.app
+          (cd ipa && zip -qry ../out/Blood-iOS7-armv7.ipa Payload)
+          # .deb (jailbreak: /Applications/Raze.app)
+          rm -rf deb && mkdir -p deb/Applications deb/DEBIAN
+          cp -a "$APP" deb/Applications/Raze.app
+          cat > deb/DEBIAN/control <<CTRL
+          Package: io.github.sithewok13.raze.ios7
+          Name: Blood (Raze)
+          Version: 0.1.${{ github.run_number }}-ios7
+          Architecture: iphoneos-arm
+          Description: Blood on Raze for 32-bit iOS 7+ (armv7, OpenGL ES). Game data not included.
+          Maintainer: Raze iOS 7 port
+          Section: Games
+          Depends: firmware (>= 7.0)
+          CTRL
+          dpkg-deb --root-owner-group -Zgzip -b deb out/Blood-iOS7-armv7.deb
+          ls -la out
+
+      - name: Save symbols (unstripped binary + symbol list)
+        if: always()
+        run: |
+          mkdir -p symbols
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$PATH"
+          BIN="$(find build -type f -name Raze -printf '%s %p\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)"
+          [ -n "$BIN" ] || { echo "no binary found"; exit 0; }
+          cp "$BIN" symbols/Raze.unstripped
+          NM="$(command -v llvm-nm || command -v nm || true)"
+          [ -z "$NM" ] || "$NM" -n -C "$BIN" > symbols/symbols.txt 2>/dev/null || true
+          ls -la symbols
+
+      - name: Upload .ipa + .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: Blood-iOS7-armv7
+          path: out/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload symbols
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Blood-iOS7-symbols
+          path: symbols/*
+          if-no-files-found: warn
+          retention-days: 30
