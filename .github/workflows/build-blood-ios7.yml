@@ -220,7 +220,19 @@ jobs:
           build zmusic -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON -DDYN_SNDFILE=OFF -DDYN_MPG123=OFF \
             -DCMAKE_DISABLE_FIND_PACKAGE_MPG123=ON -DSNDFILE_INCLUDE_DIR="$DEPS/include" -DSNDFILE_LIBRARY="$DEPS/lib/libsndfile.a"
 
-          for l in SDL2 SDL2main openal zmusic sndfile vorbisenc vorbis FLAC opus ogg; do test -f "$DEPS/lib/lib$l.a" || { echo "missing lib$l.a"; ls -la "$DEPS/lib"; exit 1; }; done
+          # libvpx (VP8/VP9 decoder for the cutscene videos: Raze needs it to compile). Plain C, no assembly (generic target),
+          # built with the same clang / SDK as everything else
+          TC="$THEOS/toolchain/linux/iphone/bin"; SDKP="$THEOS/sdks/iPhoneOS9.3.sdk"
+          git clone -q --depth 1 -b "${VPX_TAG:-v1.13.1}" https://github.com/webmproject/libvpx.git "$WORK/libvpx"
+          (cd "$WORK/libvpx" && \
+            CC="$TC/clang" CXX="$TC/clang++" LD="$TC/clang" AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" STRIP="$TC/llvm-strip" NM="$TC/llvm-nm" \
+            ./configure --target=generic-gnu --prefix="$DEPS" \
+              --extra-cflags="--target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0 -fno-modules -fno-stack-protector $BS_LLVM_FLAGS" \
+              --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-vp8-encoder --disable-vp9-encoder \
+              --disable-shared --enable-static --disable-multithread --disable-runtime-cpu-detect --disable-install-bins --disable-install-srcs \
+            && make -j"$(nproc)" && make install)
+
+          for l in SDL2 SDL2main openal zmusic vpx sndfile vorbisenc vorbis FLAC opus ogg; do test -f "$DEPS/lib/lib$l.a" || { echo "missing lib$l.a"; ls -la "$DEPS/lib"; exit 1; }; done
           ls -la "$DEPS/lib"
           CI_EOF_DEPS
           chmod +x ci/deps.sh
@@ -517,7 +529,7 @@ jobs:
           DEPS=$PWD/deps
           # only the tools are built; the game's libraries just have to be found for the configure step
           cmake -S . -B host -G Ninja -DCMAKE_BUILD_TYPE=Release -DFORCE_INTERNAL_BZIP2=ON -DNO_GTK=ON -DNO_OPENAL=ON \
-            -DHAVE_VULKAN=OFF -DCMAKE_DISABLE_FIND_PACKAGE_VPX=ON \
+            -DHAVE_VULKAN=OFF -DVPX_INCLUDE_DIR=$DEPS/include -DVPX_LIBRARIES=$DEPS/lib/libvpx.a \
             -DZMUSIC_INCLUDE_DIR=$DEPS/include -DZMUSIC_LIBRARIES=$DEPS/lib/libzmusic.a \
             -DSDL2_INCLUDE_DIR=$DEPS/include/SDL2 -DSDL2_LIBRARY=$DEPS/lib/libSDL2.a \
             > host-configure.log 2>&1 || { tail -40 host-configure.log; exit 1; }
@@ -532,7 +544,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE=$PWD/ci/armv7-ios7.cmake -DCMAKE_BUILD_TYPE=Release \
             -DIMPORT_EXECUTABLES=$PWD/host/ImportExecutables.cmake \
             -DHAVE_VULKAN=OFF -DHAVE_GLES2=ON -DNO_GTK=ON -DFORCE_INTERNAL_BZIP2=ON \
-            -DCMAKE_DISABLE_FIND_PACKAGE_VPX=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DVPX_INCLUDE_DIR=$DEPS/include -DVPX_LIBRARIES=$DEPS/lib/libvpx.a -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DSDL2_INCLUDE_DIR=$DEPS/include/SDL2 \
             "-DSDL2_LIBRARY=$DEPS/lib/libSDL2main.a;$DEPS/lib/libSDL2.a" \
             -DOPENAL_INCLUDE_DIR=$DEPS/include/AL -DOPENAL_LIBRARY=$DEPS/lib/libopenal.a \
