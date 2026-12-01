@@ -210,6 +210,9 @@ jobs:
           git -C "$WORK/zmusic" checkout -q "$ZMUSIC_SHA"
           python3 "$REPO/ios/zmusic_ios.py" "$WORK/zmusic"
           notls "$WORK/zmusic"
+          # stricmp/strnicmp are Windows names: the POSIX ones instead
+          grep -rlE '\b(stricmp|strnicmp)\b' "$WORK/zmusic" --include='*.c' --include='*.cpp' --include='*.h' --include='*.hpp' --include='*.inc' \
+            | xargs -r sed -i -E 's/\bstricmp\b/strcasecmp/g; s/\bstrnicmp\b/strncasecmp/g'
           # itoa() is not standard C and iOS' libc has none: the dumb module gets its own
           grep -rlE '\bitoa\(' "$WORK/zmusic/thirdparty" --include='*.c' --include='*.h' --include='*.inc' | while read -r f; do
             printf '#include <stdio.h>\nstatic inline char *itoa_compat(int v, char *s, int r) { (void)r; sprintf(s, "%%d", v); return s; }\n#define itoa itoa_compat\n' | cat - "$f" > "$f.new" && mv "$f.new" "$f"
