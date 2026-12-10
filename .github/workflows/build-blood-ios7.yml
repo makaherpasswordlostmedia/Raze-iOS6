@@ -572,6 +572,37 @@ jobs:
           sed -i '/^#elif defined(MY_CPU_ARM_OR_ARM64)/,/^#ifdef USE_HW_SHA/ s/^#ifdef USE_HW_SHA/#if !defined(MY_CPU_ARM64)\n  #undef USE_HW_SHA\n#endif\n\n&/' "$f"
           grep -q '^  #undef USE_HW_SHA' "$f"
 
+      - name: Fix 32-bit / iOS 7 compile errors
+        run: |
+          cat > /tmp/fix32.py <<'PY'
+          def sub(path, old, new):
+              s = open(path, encoding="utf-8", newline="").read()
+              if old not in s: raise SystemExit(f"not found in {path}: {old}")
+              open(path, "w", encoding="utf-8", newline="").write(s.replace(old, new))
+
+          # armv7 aligns double to 4 bytes: keep ModelAnim at 48 bytes
+          B = "source/common/models/bonecomponents.h"
+          for f in ("startFrame", "startTic"):
+              sub(B, f"double {f} = 0;", f"alignas(8) double {f} = 0;")
+
+          # no clock_gettime_nsec_np before iOS 10
+          shim = ("#include <mach/mach_time.h>\n"
+                  "static inline unsigned long long IOS7_Nanos() { mach_timebase_info_data_t t; "
+                  "mach_timebase_info(&t); return mach_absolute_time() * t.numer / t.denom; }\n")
+          for p in ("ios/i_ios.mm", "source/common/rendering/gles/gles_renderstate.cpp"):
+              sub(p, "clock_gettime_nsec_np(CLOCK_UPTIME_RAW)", "IOS7_Nanos()")
+              s = open(p, encoding="utf-8", newline="").read()
+              i = s.index("IOS7_Nanos()")
+              # put the helper before the first #include, outside any function
+              j = s.index("#include")
+              assert j < i
+              open(p, "w", encoding="utf-8", newline="").write(s[:j] + shim + s[j:])
+
+          # no window scenes on iOS 7
+          sub("ios/i_ios.mm", 'win.windowScene ? ", in a scene" : ", NO scene"', '""')
+          PY
+          python3 /tmp/fix32.py
+
       - name: Configure Raze (armv7, iOS 7.0, OpenGL ES, no Vulkan)
         run: |
           set -eo pipefail
@@ -586,6 +617,7 @@ jobs:
             -DOPENAL_INCLUDE_DIR=$DEPS/include/AL -DOPENAL_LIBRARY=$DEPS/lib/libopenal.a \
             -DZMUSIC_INCLUDE_DIR=$DEPS/include \
             "-DZMUSIC_LIBRARIES=$DEPS/lib/libzmusic.a;$DEPS/lib/libsndfile.a;$DEPS/lib/libvorbisenc.a;$DEPS/lib/libvorbis.a;$DEPS/lib/libFLAC.a;$DEPS/lib/libopus.a;$DEPS/lib/libogg.a" \
+            -DSTRICMP_EXISTS=0 -DSTRNICMP_EXISTS=0 \
             -DRAZE_IOS_VERSION=0.1.${{ github.run_number }} 2>&1 | tee configure.log | tail -40
 
       - name: Build
