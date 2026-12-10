@@ -616,6 +616,13 @@ jobs:
           s = s[:a] + ("  mach_timebase_info_data_t t;\n  mach_timebase_info(&t);\n"
                        "  return (double)mach_absolute_time() * t.numer / t.denom * 1e-9;") + s[b:]
           open(C, "w", encoding="utf-8", newline="").write(s)
+          # iOS 7's libc++ does not export these (libopenal needs them): instantiate them in the app
+          G = "ios/IOSGame.cpp"
+          s = open(G, encoding="utf-8", newline="").read()
+          open(G, "w", encoding="utf-8", newline="").write(
+              "#include <sstream>\n"
+              "template class std::basic_stringbuf<char>;\n"
+              "template class std::basic_istringstream<char>;\n" + s)
           PY
           python3 /tmp/fix32.py
 
