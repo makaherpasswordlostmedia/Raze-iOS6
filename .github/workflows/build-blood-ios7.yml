@@ -623,6 +623,94 @@ jobs:
               "#include <sstream>\n"
               "template class std::basic_stringbuf<char>;\n"
               "template class std::basic_istringstream<char>;\n" + s)
+          # diagnostics for "circular inheritance": print what the compiler sees
+          line = 'Error(c->cls, "Class %s has circular inheritance", FName(c->NodeName()).GetChars());'
+          diag = ('{ auto pn = c->cls->ParentName; PClass* pc = pn ? PClass::FindClass(pn->Id) : nullptr; '
+                  'Printf("IOS7DIAG class=%s parent=%s ptr=%p vmtype=%p dobject=%p left=%u done=%u\\n", '
+                  'FName(c->NodeName()).GetChars(), pn ? FName(pn->Id).GetChars() : "-", (void*)pc, '
+                  'pc ? (void*)pc->VMType : nullptr, (void*)RUNTIME_CLASS(DObject), '
+                  '(unsigned)OrigClasses.Size(), (unsigned)Classes.Size()); }\n\t\t')
+          sub("source/common/scripting/frontend/zcc_compile.cpp", line, diag + line)
+          # "circular inheritance" on armv7: resolve Object first, so its subclasses do not wait for a second pass
+          Z = "source/common/scripting/frontend/zcc_compile.cpp"
+          src = open(Z, encoding="utf-8", newline="").read()
+          a = src.index("void ZCCCompiler::CreateClassTypes()")
+          key = "bool donesomething = true;"
+          k = src.index(key, a)
+          first = ("for (unsigned n = 1; n < OrigClasses.Size(); n++)\n"
+                   "\t{\n"
+                   "\t\tif (OrigClasses[n]->NodeName() == NAME_Object)\n"
+                   "\t\t{\n"
+                   "\t\t\tauto obj = OrigClasses[n];\n"
+                   "\t\t\tfor (unsigned m = n; m > 0; m--) OrigClasses[m] = OrigClasses[m - 1];\n"
+                   "\t\t\tOrigClasses[0] = obj;\n"
+                   "\t\t\tbreak;\n"
+                   "\t\t}\n"
+                   "\t}\n\t")
+          open(Z, "w", encoding="utf-8", newline="").write(src[:k] + first + src[k:])
+          # trace every step of class resolution into the log
+          src = open(Z, encoding="utf-8", newline="").read()
+          a = src.index("void ZCCCompiler::CreateClassTypes()")
+          def before(key, code):
+              global src
+              k = src.index(key, a)
+              src = src[:k] + code + src[k:]
+          def after(key, code):
+              global src
+              k = src.index(key, a) + len(key)
+              src = src[:k] + code + src[k:]
+          before("bool donesomething = true;",
+                 'int pass = 0;\n\tPrintf("IOS7DIAG start classes=%u ptrsize=%u\\n", (unsigned)OrigClasses.Size(), (unsigned)sizeof(void*));\n\t')
+          after("donesomething = false;\n",
+                '\t\tpass++;\n\t\tPrintf("IOS7DIAG pass=%d left=%u done=%u\\n", pass, (unsigned)OrigClasses.Size(), (unsigned)Classes.Size());\n')
+          before("if (parent != nullptr && (parent->VMType != nullptr",
+                 'Printf("IOS7DIAG p%d i=%u %s parent=%p vmtype=%p\\n", pass, i, FName(c->NodeName()).GetChars(), '
+                 '(void*)parent, parent ? (void*)parent->VMType : nullptr);\n\t\t\tfflush(stdout);\n\n\t\t\t')
+          before("// What's left refers to some other class",
+                 'Printf("IOS7DIAG end passes=%d left=%u done=%u\\n", pass, (unsigned)OrigClasses.Size(), (unsigned)Classes.Size());\n\tfflush(stdout);\n\n\t')
+          open(Z, "w", encoding="utf-8", newline="").write(src)
+          # crash report: signal, address and call stack into Documents/ios7-crash.txt and the log
+          crash = r"""#include <signal.h>
+          #include <execinfo.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <mach-o/dyld.h>
+          static char ios7CrashPath[1024];
+          static long ios7Slide;
+          static void IOS7_Crash(int sig, siginfo_t* info, void*)
+          {
+              void* frames[64];
+              const int n = backtrace(frames, 64);
+              char head[200];
+              const int len = snprintf(head, sizeof(head), "\nIOS7CRASH signal=%d address=%p slide=0x%lx\n", sig, info->si_addr, ios7Slide);
+              const int file = open(ios7CrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+              const int out[2] = { file, 1 };
+              for (int i = 0; i < 2; i++)
+              {
+                  if (out[i] < 0) continue;
+                  write(out[i], head, len);
+                  backtrace_symbols_fd(frames, n, out[i]);
+              }
+              raise(sig);
+          }
+          extern "C" void IOS7_InstallCrashLog()
+          {
+              const char* home = getenv("HOME");
+              snprintf(ios7CrashPath, sizeof(ios7CrashPath), "%s/Documents/ios7-crash.txt", home ? home : ".");
+              ios7Slide = (long)_dyld_get_image_vmaddr_slide(0);
+              struct sigaction sa = {};
+              sa.sa_sigaction = IOS7_Crash;
+              sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+              const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP };
+              for (int s : sigs) sigaction(s, &sa, nullptr);
+          }
+          """
+          s = open(G, encoding="utf-8", newline="").read()
+          open(G, "w", encoding="utf-8", newline="").write(crash + s)
+          sub(Z, "void ZCCCompiler::CreateClassTypes()", 'extern "C" void IOS7_InstallCrashLog();\n\nvoid ZCCCompiler::CreateClassTypes()')
+          sub(Z, "int pass = 0;", "IOS7_InstallCrashLog();\n\tint pass = 0;")
           PY
           python3 /tmp/fix32.py
 
