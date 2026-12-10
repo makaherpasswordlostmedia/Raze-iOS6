@@ -600,6 +600,22 @@ jobs:
 
           # no window scenes on iOS 7
           sub("ios/i_ios.mm", 'win.windowScene ? ", in a scene" : ", NO scene"', '""')
+          # allow a 32-bit build (upstream only supports 64-bit)
+          sub("source/common/engine/i_interface.cpp", "static_assert(sizeof(void*) == 8,", "static_assert(sizeof(void*) >= 4,")
+
+          # 32-bit: size_t index is ambiguous with the built-in [] on const char*
+          sub("source/games/duke/src/gamedef.cpp", "char& operator[](size_t pos)", "char& operator[](ptrdiff_t pos)")
+
+          # no clock_gettime before iOS 10
+          C = "ios/iosCapture.cpp"
+          sub(C, "#include <time.h>", "#include <time.h>\n#include <mach/mach_time.h>")
+          s = open(C, encoding="utf-8", newline="").read()
+          a = s.index("  struct timespec ts;")
+          end = "(double)ts.tv_nsec * 1e-9;"
+          b = s.index(end, a) + len(end)
+          s = s[:a] + ("  mach_timebase_info_data_t t;\n  mach_timebase_info(&t);\n"
+                       "  return (double)mach_absolute_time() * t.numer / t.denom * 1e-9;") + s[b:]
+          open(C, "w", encoding="utf-8", newline="").write(s)
           PY
           python3 /tmp/fix32.py
 
