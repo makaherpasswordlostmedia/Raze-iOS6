@@ -566,6 +566,12 @@ jobs:
           cmake --build host --target zipdir lemon re2c
           test -f host/ImportExecutables.cmake
 
+      - name: Fix lzma SHA-256 on armv7
+        run: |
+          f=libraries/lzma/C/Sha256Opt.c
+          sed -i '/^#elif defined(MY_CPU_ARM_OR_ARM64)/,/^#ifdef USE_HW_SHA/ s/^#ifdef USE_HW_SHA/#if !defined(MY_CPU_ARM64)\n  #undef USE_HW_SHA\n#endif\n\n&/' "$f"
+          grep -q '^  #undef USE_HW_SHA' "$f"
+
       - name: Configure Raze (armv7, iOS 7.0, OpenGL ES, no Vulkan)
         run: |
           set -eo pipefail
