@@ -107,7 +107,7 @@ jobs:
           set(CMAKE_C_FLAGS_INIT "${_F}")
           set(CMAKE_CXX_FLAGS_INIT "${_F} -stdlib=libc++")
           set(CMAKE_OBJC_FLAGS_INIT "${_F}")
-          set(CMAKE_EXE_LINKER_FLAGS_INIT "--target=armv7-apple-ios7.0 -stdlib=libc++ -Wl,-dead_strip")
+          set(CMAKE_EXE_LINKER_FLAGS_INIT "--target=armv7-apple-ios7.0 -stdlib=libc++")
           CI_EOF_CMAKE
           cat > ci/libtool-wrapper.sh <<'CI_EOF_LIBTOOL'
           #!/bin/sh
@@ -224,10 +224,16 @@ jobs:
           # built with the same clang / SDK as everything else
           TC="$THEOS/toolchain/linux/iphone/bin"; SDKP="$THEOS/sdks/iPhoneOS9.3.sdk"
           git clone -q --depth 1 -b "${VPX_TAG:-v1.13.1}" https://github.com/webmproject/libvpx.git "$WORK/libvpx"
+          # wrappers with the iOS target baked in: libvpx's configure calls the bare compiler for its link test
+          mkdir -p "$WORK/vpxbin"
+          for t in clang clang++; do
+            w="$WORK/vpxbin/${t/++/xx}"
+            extra=""; [ "$t" = "clang++" ] && extra="-stdlib=libc++"
+            printf '#!/bin/sh\nexec "%s/%s" --target=armv7-apple-ios7.0 -arch armv7 -isysroot "%s" -miphoneos-version-min=7.0 %s "$@"\n' "$TC" "$t" "$SDKP" "$extra" > "$w"
+            chmod +x "$w"
+          done
           (cd "$WORK/libvpx" && \
-            CC="$TC/clang --target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0" \
-            CXX="$TC/clang++ --target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0 -stdlib=libc++" \
-            LD="$TC/clang --target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0" \
+            CC="$WORK/vpxbin/clang" CXX="$WORK/vpxbin/clangxx" LD="$WORK/vpxbin/clangxx" \
             AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" STRIP="$TC/llvm-strip" NM="$TC/llvm-nm" \
             ./configure --target=generic-gnu --prefix="$DEPS" \
               --extra-cflags="--target=armv7-apple-ios7.0 -arch armv7 -isysroot $SDKP -miphoneos-version-min=7.0 -fno-modules -fno-stack-protector $BS_LLVM_FLAGS" \
@@ -277,6 +283,27 @@ jobs:
           sub(C, "\t\tset_source_files_properties( ../ios/iosPhotos.mm PROPERTIES COMPILE_FLAGS -fobjc-arc )\n", "")
           sub(C, "\t# The CAMERA's photos go to Photos (iosPhotos.mm, in PLAT_OSX_SOURCES)\nelse()",
                  "\t# iOS 7: the CAMERA's photos are written as PNG files by the rig's stand-in\n\tlist( APPEND GAME_SOURCES ../ios/iosPhotos_rig.cpp )\nelse()")
+
+          # ---------------------------------------------------------------- 32-bit ARM in the arch detection
+          A = "cmake/TargetArch.cmake"
+          sub(A, """            elseif("${osx_arch}" STREQUAL "arm64")
+                          set(osx_arch_arm64 TRUE)
+          """, """            elseif("${osx_arch}" STREQUAL "arm64")
+                          set(osx_arch_arm64 TRUE)
+                      elseif("${osx_arch}" STREQUAL "armv7")
+                          set(osx_arch_armv7 TRUE)
+          """)
+          sub(A, """        if(osx_arch_arm64)
+                      list(APPEND ARCH arm64)
+                  endif()
+          """, """        if(osx_arch_arm64)
+                      list(APPEND ARCH arm64)
+                  endif()
+
+                  if(osx_arch_armv7)
+                      list(APPEND ARCH armv7)
+                  endif()
+          """)
 
           # ---------------------------------------------------------------- thread_local (no TLS before iOS 9)
           for root in ("source", "libraries"):
@@ -539,9 +566,113 @@ jobs:
           cmake --build host --target zipdir lemon re2c
           test -f host/ImportExecutables.cmake
 
+      - name: Fix lzma SHA-256 on armv7
+        run: |
+          f=libraries/lzma/C/Sha256Opt.c
+          sed -i '/^#elif defined(MY_CPU_ARM_OR_ARM64)/,/^#ifdef USE_HW_SHA/ s/^#ifdef USE_HW_SHA/#if !defined(MY_CPU_ARM64)\n  #undef USE_HW_SHA\n#endif\n\n&/' "$f"
+          grep -q '^  #undef USE_HW_SHA' "$f"
+
+      - name: Fix 32-bit / iOS 7 compile errors
+        run: |
+          cat > /tmp/fix32.py <<'PY'
+          def sub(path, old, new):
+              s = open(path, encoding="utf-8", newline="").read()
+              if old not in s: raise SystemExit(f"not found in {path}: {old}")
+              open(path, "w", encoding="utf-8", newline="").write(s.replace(old, new))
+
+          # armv7 aligns double to 4 bytes: keep ModelAnim at 48 bytes
+          B = "source/common/models/bonecomponents.h"
+          for f in ("startFrame", "startTic"):
+              sub(B, f"double {f} = 0;", f"alignas(8) double {f} = 0;")
+
+          # no clock_gettime_nsec_np before iOS 10
+          shim = ("#include <mach/mach_time.h>\n"
+                  "static inline unsigned long long IOS7_Nanos() { mach_timebase_info_data_t t; "
+                  "mach_timebase_info(&t); return mach_absolute_time() * t.numer / t.denom; }\n")
+          for p in ("ios/i_ios.mm", "source/common/rendering/gles/gles_renderstate.cpp"):
+              sub(p, "clock_gettime_nsec_np(CLOCK_UPTIME_RAW)", "IOS7_Nanos()")
+              s = open(p, encoding="utf-8", newline="").read()
+              i = s.index("IOS7_Nanos()")
+              # put the helper before the first #include, outside any function
+              j = s.index("#include")
+              assert j < i
+              open(p, "w", encoding="utf-8", newline="").write(s[:j] + shim + s[j:])
+
+          # no window scenes on iOS 7
+          sub("ios/i_ios.mm", 'win.windowScene ? ", in a scene" : ", NO scene"', '""')
+          # allow a 32-bit build (upstream only supports 64-bit)
+          sub("source/common/engine/i_interface.cpp", "static_assert(sizeof(void*) == 8,", "static_assert(sizeof(void*) >= 4,")
+
+          # 32-bit: size_t index is ambiguous with the built-in [] on const char*
+          sub("source/games/duke/src/gamedef.cpp", "char& operator[](size_t pos)", "char& operator[](ptrdiff_t pos)")
+
+          # no clock_gettime before iOS 10
+          C = "ios/iosCapture.cpp"
+          sub(C, "#include <time.h>", "#include <time.h>\n#include <mach/mach_time.h>")
+          s = open(C, encoding="utf-8", newline="").read()
+          a = s.index("  struct timespec ts;")
+          end = "(double)ts.tv_nsec * 1e-9;"
+          b = s.index(end, a) + len(end)
+          s = s[:a] + ("  mach_timebase_info_data_t t;\n  mach_timebase_info(&t);\n"
+                       "  return (double)mach_absolute_time() * t.numer / t.denom * 1e-9;") + s[b:]
+          open(C, "w", encoding="utf-8", newline="").write(s)
+          # iOS 7's libc++ does not export these (libopenal needs them): instantiate them in the app
+          G = "ios/IOSGame.cpp"
+          s = open(G, encoding="utf-8", newline="").read()
+          open(G, "w", encoding="utf-8", newline="").write(
+              "#include <sstream>\n"
+              "template class std::basic_stringbuf<char>;\n"
+              "template class std::basic_istringstream<char>;\n" + s)
+          # crash report: signal, address and call stack into Documents/ios7-crash.txt and the log
+          crash = r"""#include <signal.h>
+          #include <execinfo.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <mach-o/dyld.h>
+          static char ios7CrashPath[1024];
+          static long ios7Slide;
+          static void IOS7_Crash(int sig, siginfo_t* info, void*)
+          {
+              void* frames[64];
+              const int n = backtrace(frames, 64);
+              char head[200];
+              const int len = snprintf(head, sizeof(head), "\nIOS7CRASH signal=%d address=%p slide=0x%lx\n", sig, info->si_addr, ios7Slide);
+              const int file = open(ios7CrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+              const int out[2] = { file, 1 };
+              for (int i = 0; i < 2; i++)
+              {
+                  if (out[i] < 0) continue;
+                  write(out[i], head, len);
+                  backtrace_symbols_fd(frames, n, out[i]);
+              }
+              raise(sig);
+          }
+          extern "C" void IOS7_InstallCrashLog()
+          {
+              const char* home = getenv("HOME");
+              snprintf(ios7CrashPath, sizeof(ios7CrashPath), "%s/Documents/ios7-crash.txt", home ? home : ".");
+              ios7Slide = (long)_dyld_get_image_vmaddr_slide(0);
+              struct sigaction sa = {};
+              sa.sa_sigaction = IOS7_Crash;
+              sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+              const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP };
+              for (int s : sigs) sigaction(s, &sa, nullptr);
+          }
+          """
+          s = open(G, encoding="utf-8", newline="").read()
+          open(G, "w", encoding="utf-8", newline="").write(crash + s)
+          T = "source/common/objects/dobjtype.cpp"
+          sub(T, "void PClass::StaticInit ()", 'extern "C" void IOS7_InstallCrashLog();\n\nvoid PClass::StaticInit ()')
+          sub(T, "Namespaces.GlobalNamespace = Namespaces.NewNamespace(0);", "IOS7_InstallCrashLog();\n\tNamespaces.GlobalNamespace = Namespaces.NewNamespace(0);")
+          sub(T, "// Keep built-in classes in consistant order.", 'Printf("IOS7DIAG native classes registered: %u\\n", (unsigned)AllClasses.Size());\n\n\t// Keep built-in classes in consistant order.')
+          PY
+          python3 /tmp/fix32.py
+
       - name: Configure Raze (armv7, iOS 7.0, OpenGL ES, no Vulkan)
         run: |
-          set -e
+          set -eo pipefail
           DEPS=$PWD/deps
           cmake -S . -B build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE=$PWD/ci/armv7-ios7.cmake -DCMAKE_BUILD_TYPE=Release \
@@ -553,6 +684,7 @@ jobs:
             -DOPENAL_INCLUDE_DIR=$DEPS/include/AL -DOPENAL_LIBRARY=$DEPS/lib/libopenal.a \
             -DZMUSIC_INCLUDE_DIR=$DEPS/include \
             "-DZMUSIC_LIBRARIES=$DEPS/lib/libzmusic.a;$DEPS/lib/libsndfile.a;$DEPS/lib/libvorbisenc.a;$DEPS/lib/libvorbis.a;$DEPS/lib/libFLAC.a;$DEPS/lib/libopus.a;$DEPS/lib/libogg.a" \
+            -DSTRICMP_EXISTS=0 -DSTRNICMP_EXISTS=0 -DCLOCK_GETTIME_IN_RT=0 -DCLOCK_GETTIME_EXISTS=0 \
             -DRAZE_IOS_VERSION=0.1.${{ github.run_number }} 2>&1 | tee configure.log | tail -40
 
       - name: Build
