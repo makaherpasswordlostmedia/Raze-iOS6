@@ -633,7 +633,7 @@ jobs:
             -DOPENAL_INCLUDE_DIR=$DEPS/include/AL -DOPENAL_LIBRARY=$DEPS/lib/libopenal.a \
             -DZMUSIC_INCLUDE_DIR=$DEPS/include \
             "-DZMUSIC_LIBRARIES=$DEPS/lib/libzmusic.a;$DEPS/lib/libsndfile.a;$DEPS/lib/libvorbisenc.a;$DEPS/lib/libvorbis.a;$DEPS/lib/libFLAC.a;$DEPS/lib/libopus.a;$DEPS/lib/libogg.a" \
-            -DSTRICMP_EXISTS=0 -DSTRNICMP_EXISTS=0 \
+            -DSTRICMP_EXISTS=0 -DSTRNICMP_EXISTS=0 -DCLOCK_GETTIME_IN_RT=0 -DCLOCK_GETTIME_EXISTS=0 \
             -DRAZE_IOS_VERSION=0.1.${{ github.run_number }} 2>&1 | tee configure.log | tail -40
 
       - name: Build
