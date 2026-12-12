@@ -711,6 +711,18 @@ jobs:
           open(G, "w", encoding="utf-8", newline="").write(crash + s)
           sub(Z, "void ZCCCompiler::CreateClassTypes()", 'extern "C" void IOS7_InstallCrashLog();\n\nvoid ZCCCompiler::CreateClassTypes()')
           sub(Z, "int pass = 0;", "IOS7_InstallCrashLog();\n\tint pass = 0;")
+
+          # THE BLACK SCREEN: every native class's ClassReg pointer lives in __DATA,creg, and (unlike the areg/freg/greg/
+          # yreg/vreg ones) it is not marked "used". With -Wl,-dead_strip ld64 throws the whole section away, so
+          # PClass::StaticInit registers nothing (not even DObject: "dobject=00000000"), PClass::FindClass finds nothing,
+          # and every ZScript class waits forever for its parent: "Class Object has circular inheritance".
+          # "used" makes clang emit .no_dead_strip for it, so the section survives.
+          sub("source/common/objects/dobject.h",
+              "ClassReg * const cls::RegistrationInfoPtr __attribute__((section(SECTION_CREG))) = &cls::RegistrationInfo;",
+              "ClassReg * const cls::RegistrationInfoPtr __attribute__((section(SECTION_CREG))) __attribute__((used)) = &cls::RegistrationInfo;")
+          # the log shows how many native classes were registered (0 = the section is missing again)
+          sub("source/common/objects/dobjtype.cpp", "// Keep built-in classes in consistant order.",
+              'Printf("IOS7DIAG native classes registered: %u\\n", (unsigned)AllClasses.Size());\n\n\t// Keep built-in classes in consistant order.')
           PY
           python3 /tmp/fix32.py
 
