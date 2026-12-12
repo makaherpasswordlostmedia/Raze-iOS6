@@ -906,6 +906,66 @@ jobs:
           sub(GH, 'error << "Vertex shader:\\n" << buffer << "\\n";', 'IOS7_GLLog("IOS7GL shader %s vertex log: %.600s\\n", name, buffer); error << "Vertex shader:\\n" << buffer << "\\n";')
           sub(GH, 'error << "Fragment shader:\\n" << buffer << "\\n";', 'IOS7_GLLog("IOS7GL shader %s fragment log: %.600s\\n", name, buffer); error << "Fragment shader:\\n" << buffer << "\\n";')
           sub(GH, 'error << "Linking:\\n" << buffer << "\\n";', 'IOS7_GLLog("IOS7GL shader %s link log: %.600s\\n", name, buffer); error << "Linking:\\n" << buffer << "\\n";')
+
+          # ---------- THE BLACK MENU: OpenGL ES 2.0 on iOS 7 has no full non-power-of-two textures ----------
+          # the log: "IOS7GL error 0x502 at glGenerateMipmap" for the 142x22, 320x14, 6x9, 6x7 ... textures (npot=1). Such a
+          # texture cannot be mipmapped or repeated (only GL_APPLE_texture_2D_limited_npot), so it is incomplete and samples black.
+          # The fix: stretch every non-power-of-two texture to the next power of two (the UVs stay 0..1, so nothing else changes).
+          GT = "source/common/rendering/gles/gles_hwtexture.cpp"
+          sub(GT, "unsigned int FHardwareTexture::CreateTexture(unsigned char * buffer", r'''// Bilinear stretch of a tightly packed image (1 byte per pixel, or 4 as BGRA with the colour weighted by alpha)
+          static void IOS7_Stretch(const unsigned char* src, int sw, int sh, int dw, int dh, int bpp, unsigned char* dst)
+          {
+          	for (int y = 0; y < dh; y++)
+          	{
+          		float fy = (y + 0.5f) * sh / dh - 0.5f;
+          		int y0 = (int)floorf(fy);
+          		const float ty = fy - y0;
+          		int y1 = y0 + 1;
+          		y0 = y0 < 0 ? 0 : (y0 > sh - 1 ? sh - 1 : y0);
+          		y1 = y1 < 0 ? 0 : (y1 > sh - 1 ? sh - 1 : y1);
+          		for (int x = 0; x < dw; x++)
+          		{
+          			float fx = (x + 0.5f) * sw / dw - 0.5f;
+          			int x0 = (int)floorf(fx);
+          			const float tx = fx - x0;
+          			int x1 = x0 + 1;
+          			x0 = x0 < 0 ? 0 : (x0 > sw - 1 ? sw - 1 : x0);
+          			x1 = x1 < 0 ? 0 : (x1 > sw - 1 ? sw - 1 : x1);
+          			const unsigned char* p00 = src + ((size_t)y0 * sw + x0) * bpp;
+          			const unsigned char* p10 = src + ((size_t)y0 * sw + x1) * bpp;
+          			const unsigned char* p01 = src + ((size_t)y1 * sw + x0) * bpp;
+          			const unsigned char* p11 = src + ((size_t)y1 * sw + x1) * bpp;
+          			const float w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+          			unsigned char* d = dst + ((size_t)y * dw + x) * bpp;
+          			if (bpp == 1)
+          			{
+          				d[0] = (unsigned char)(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 0.5f);
+          			}
+          			else
+          			{
+          				const float a00 = p00[3] * w00, a10 = p10[3] * w10, a01 = p01[3] * w01, a11 = p11[3] * w11;
+          				const float asum = a00 + a10 + a01 + a11;
+          				for (int c = 0; c < 3; c++)
+          					d[c] = asum > 0 ? (unsigned char)((p00[c] * a00 + p10[c] * a10 + p01[c] * a01 + p11[c] * a11) / asum + 0.5f) : 0;
+          				d[3] = (unsigned char)(asum + 0.5f);
+          			}
+          		}
+          	}
+          }
+
+          unsigned int FHardwareTexture::CreateTexture(unsigned char * buffer''')
+          sub(GT, "\trw = GetTexDimension(w);\n\trh = GetTexDimension(h);\n",
+                  "\trw = GetTexDimension(w);\n\trh = GetTexDimension(h);\n"
+                  "\tif (gles.glesMode == GLES_MODE_GLES && !gles.npotAvailable)\n\t{\n"
+                  "\t\t// OpenGL ES 2.0 without GL_OES_texture_npot: only power-of-two textures can be mipmapped and repeated\n"
+                  "\t\tint p = 1;\n\t\twhile (p < rw) p <<= 1;\n\t\trw = p > gles.max_texturesize ? gles.max_texturesize : p;\n"
+                  "\t\tp = 1;\n\t\twhile (p < rh) p <<= 1;\n\t\trh = p > gles.max_texturesize ? gles.max_texturesize : p;\n\t}\n")
+          sub(GT, "\t\tif (rw < w || rh < h)\n", "\t\tif (rw != w || rh != h)\n")
+          sub(GT, "\t\t\t\tResize(w, h, rw, rh, buffer, scaledbuffer);\n",
+                  "\t\t\t\tif (glTextureBytes == 1 || (rw >= w && rh >= h)) IOS7_Stretch(buffer, w, h, rw, rh, glTextureBytes == 1 ? 1 : 4, scaledbuffer);\n"
+                  "\t\t\t\telse Resize(w, h, rw, rh, buffer, scaledbuffer);\n")
+          # probe more frames: the first 20, then every 120th
+          sub("source/common/rendering/gles/gles_framebuffer.cpp", "(ios7Frame < 8 || ios7Frame % 300 == 0)", "(ios7Frame < 20 || ios7Frame % 120 == 0)")
           PY
           python3 /tmp/fix32.py
 
