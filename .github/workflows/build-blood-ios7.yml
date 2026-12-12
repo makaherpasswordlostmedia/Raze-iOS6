@@ -720,6 +720,32 @@ jobs:
           sub("source/common/objects/dobject.h",
               "ClassReg * const cls::RegistrationInfoPtr __attribute__((section(SECTION_CREG))) = &cls::RegistrationInfo;",
               "ClassReg * const cls::RegistrationInfoPtr __attribute__((section(SECTION_CREG))) __attribute__((used)) = &cls::RegistrationInfo;")
+          # "Could not load QAV 118": the QAVs 0..124 come from the player's BLOOD.RFF; when one is missing there, use the
+          # copy bundled in raze.pk3 (engine.def defines them as 10000+id), instead of stopping the game
+          sub("source/games/blood/src/qav.cpp",
+              "\tint index = fileSystem.FindResource(res_id, \"QAV\");\n\tif (index < 0)\n",
+              "\tint index = fileSystem.FindResource(res_id, \"QAV\");\n"
+              "\tif (index < 0 && res_id < 10000) index = fileSystem.FindResource(res_id + 10000, \"QAV\"); // bundled copy\n"
+              "\tif (index < 0)\n")
+          # if it still fails, the alert says what the file system holds (read it off the screen)
+          sub("source/games/blood/src/weapon.cpp",
+              "\t\t\t\tI_Error(\"Could not load QAV %d\\n\", i);\n",
+              "\t\t\t{\n"
+              "\t\t\t\tint nq = 0, ni = 0;\n"
+              "\t\t\t\tfor (int k = 0; k < fileSystem.GetNumEntries(); k++)\n"
+              "\t\t\t\t{\n"
+              "\t\t\t\t\tconst char* nm = fileSystem.GetFileFullName(k);\n"
+              "\t\t\t\t\tconst char* dot = nm ? strrchr(nm, '.') : nullptr;\n"
+              "\t\t\t\t\tif (dot && (dot[1] | 32) == 'q' && (dot[2] | 32) == 'a' && (dot[3] | 32) == 'v' && !dot[4])\n"
+              "\t\t\t\t\t{\n"
+              "\t\t\t\t\t\tnq++;\n"
+              "\t\t\t\t\t\tif (fileSystem.GetResourceId(k) >= 0) ni++;\n"
+              "\t\t\t\t\t}\n"
+              "\t\t\t\t}\n"
+              "\t\t\t\tI_Error(\"Could not load QAV %d (QAV files %d, with id %d; id117 %d, id118 %d, id119 %d, id10118 %d)\\n\", i, nq, ni,\n"
+              "\t\t\t\t\tfileSystem.FindResource(117, \"QAV\"), fileSystem.FindResource(118, \"QAV\"),\n"
+              "\t\t\t\t\tfileSystem.FindResource(119, \"QAV\"), fileSystem.FindResource(10118, \"QAV\"));\n"
+              "\t\t\t}\n")
           # the log shows how many native classes were registered (0 = the section is missing again)
           sub("source/common/objects/dobjtype.cpp", "// Keep built-in classes in consistant order.",
               'Printf("IOS7DIAG native classes registered: %u\\n", (unsigned)AllClasses.Size());\n\n\t// Keep built-in classes in consistant order.')
