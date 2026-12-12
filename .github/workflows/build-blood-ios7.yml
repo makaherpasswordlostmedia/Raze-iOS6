@@ -663,9 +663,6 @@ jobs:
                  'int pass = 0;\n\tPrintf("IOS7DIAG start classes=%u ptrsize=%u\\n", (unsigned)OrigClasses.Size(), (unsigned)sizeof(void*));\n\t')
           after("donesomething = false;\n",
                 '\t\tpass++;\n\t\tPrintf("IOS7DIAG pass=%d left=%u done=%u\\n", pass, (unsigned)OrigClasses.Size(), (unsigned)Classes.Size());\n')
-          before("if (parent != nullptr && (parent->VMType != nullptr",
-                 'Printf("IOS7DIAG p%d i=%u %s parent=%p vmtype=%p\\n", pass, i, FName(c->NodeName()).GetChars(), '
-                 '(void*)parent, parent ? (void*)parent->VMType : nullptr);\n\t\t\tfflush(stdout);\n\n\t\t\t')
           before("// What's left refers to some other class",
                  'Printf("IOS7DIAG end passes=%d left=%u done=%u\\n", pass, (unsigned)OrigClasses.Size(), (unsigned)Classes.Size());\n\tfflush(stdout);\n\n\t')
           open(Z, "w", encoding="utf-8", newline="").write(src)
@@ -749,6 +746,166 @@ jobs:
           # the log shows how many native classes were registered (0 = the section is missing again)
           sub("source/common/objects/dobjtype.cpp", "// Keep built-in classes in consistant order.",
               'Printf("IOS7DIAG native classes registered: %u\\n", (unsigned)AllClasses.Size());\n\n\t// Keep built-in classes in consistant order.')
+
+          # ---------- OpenGL diagnostics: every line starts with IOS7GL in raze-log.txt ----------
+          GS = "source/common/rendering/gles/gles_system.h"
+          sub(GS, "namespace OpenGLESRenderer\n", r'''extern "C" {
+          	extern int ios7ProbeOn, ios7DrawCount, ios7DrawErrs;
+          	void IOS7_GLLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+          	void IOS7_GLErr(const char* tag);
+          }
+
+          namespace OpenGLESRenderer
+          ''')
+          GC = "source/common/rendering/gles/gles_system.cpp"
+          sub(GC, "static TArray<FString>  m_Extensions;", r'''extern "C" {
+          int ios7ProbeOn = 1, ios7DrawCount = 0, ios7DrawErrs = 0;
+          static int ios7ErrTotal = 0;
+
+          void IOS7_GLLog(const char* fmt, ...)
+          {
+          	char buf[900];
+          	va_list ap;
+          	va_start(ap, fmt);
+          	vsnprintf(buf, sizeof(buf), fmt, ap);
+          	va_end(ap);
+          	Printf("%s", buf);
+          }
+
+          // drains the GL error queue; says where the first errors came from
+          void IOS7_GLErr(const char* tag)
+          {
+          	GLenum e;
+          	int n = 0;
+          	while ((e = glGetError()) != GL_NO_ERROR && n++ < 8)
+          		if (ios7ErrTotal++ < 150) IOS7_GLLog("IOS7GL error 0x%x at %s\n", (unsigned)e, tag);
+          }
+          }
+
+          static TArray<FString>  m_Extensions;''')
+          sub(GC, "\t\tsetGlVersion(glVersion);\n", r'''		{
+          			GLint vu = 0, fu = 0, vy = 0, va = 0, ts = 0, pr[2] = { 0, 0 }, pp = 0;
+          			glGetIntegerv(GL_MAX_VERTEX_UNIFORM_VECTORS, &vu);
+          			glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_VECTORS, &fu);
+          			glGetIntegerv(GL_MAX_VARYING_VECTORS, &vy);
+          			glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &va);
+          			glGetIntegerv(GL_MAX_TEXTURE_SIZE, &ts);
+          			glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, pr, &pp);
+          			IOS7_GLLog("IOS7GL caps: mode=%d depthStencil=%d npot=%d mapped=%d bgraRGBA=%d aniso=%d defaultFB=%u maxTex=%d\n",
+          				gles.glesMode, (int)gles.depthStencilAvailable, (int)gles.npotAvailable, (int)gles.useMappedBuffers,
+          				(int)gles.bgraInternalRGBA, (int)gles.anistropicFilterAvailable, gles.defaultFramebuffer, ts);
+          			IOS7_GLLog("IOS7GL limits: vertexUniforms=%d fragmentUniforms=%d varyings=%d attribs=%d fragHighpRange=%d,%d precision=%d\n",
+          				vu, fu, vy, va, pr[0], pr[1], pp);
+          			IOS7_GLErr("InitGLES");
+          		}
+          		setGlVersion(glVersion);
+          ''')
+
+          # --- frame loop: probes of the scene buffer and of the screen, a line per frame
+          GF = "source/common/rendering/gles/gles_framebuffer.cpp"
+          sub(GF, "void OpenGLFrameBuffer::Update()\n{\n", r'''static int ios7Frame = 0;
+
+          // reads a 7x7 grid of pixels from the bound frame buffer: tells whether anything was drawn there
+          static void IOS7_Probe(const char* tag, int w, int h)
+          {
+          	if (!ios7ProbeOn || w <= 0 || h <= 0) return;
+          	GLint fb = 0, vp[4] = { 0, 0, 0, 0 };
+          	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+          	glGetIntegerv(GL_VIEWPORT, vp);
+          	const GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+          	int nonblack = 0, total = 0;
+          	unsigned char px[4], mid[4] = { 0, 0, 0, 0 }, corner[4] = { 0, 0, 0, 0 };
+          	glPixelStorei(GL_PACK_ALIGNMENT, 1);
+          	for (int j = 0; j < 7; j++)
+          		for (int i = 0; i < 7; i++)
+          		{
+          			px[0] = px[1] = px[2] = px[3] = 0;
+          			glReadPixels((w - 1) * (i + 1) / 8, (h - 1) * (j + 1) / 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+          			total++;
+          			if (px[0] | px[1] | px[2]) nonblack++;
+          			if (i == 3 && j == 3) memcpy(mid, px, 4);
+          			if (i == 0 && j == 0) memcpy(corner, px, 4);
+          		}
+          	glPixelStorei(GL_PACK_ALIGNMENT, 4);
+          	IOS7_GLLog("IOS7GL probe frame %d [%s] fb=%d status=0x%x size=%dx%d viewport=%d,%d,%d,%d nonblack=%d/%d mid=%02x%02x%02x%02x corner=%02x%02x%02x%02x\n",
+          		ios7Frame, tag, (int)fb, (unsigned)st, w, h, vp[0], vp[1], vp[2], vp[3], nonblack, total,
+          		mid[0], mid[1], mid[2], mid[3], corner[0], corner[1], corner[2], corner[3]);
+          	IOS7_GLErr(tag);
+          }
+
+          static void IOS7_ProbeScene()
+          {
+          	if (!ios7ProbeOn || !GLRenderer || !GLRenderer->mBuffers) return;
+          	GLRenderer->mBuffers->BindCurrentFB();
+          	IOS7_Probe("scene after 2D", GLRenderer->mBuffers->GetWidth(), GLRenderer->mBuffers->GetHeight());
+          }
+
+          void OpenGLFrameBuffer::Update()
+          {
+          ''')
+          sub(GF, "\t\tDraw2D();\n\t\ttwod->Clear();\n\t\tiosCamera_AfterHud();\n",
+                  "\t\tDraw2D();\n\t\ttwod->Clear();\n\t\tIOS7_GLErr(\"Draw2D\");\n\t\tIOS7_ProbeScene();\n\t\tiosCamera_AfterHud();\n")
+          sub(GF, "\tGLRenderer->Flush();\n\tFlush3D.Unclock();\n\n\tSwap();\n\tSuper::Update();\n",
+                  "\tGLRenderer->Flush();\n\tFlush3D.Unclock();\n"
+                  "\tIOS7_GLErr(\"Flush (present)\");\n"
+                  "\tif (ios7ProbeOn)\n\t{\n"
+                  "\t\tglBindFramebuffer(GL_FRAMEBUFFER, gles.defaultFramebuffer);\n"
+                  "\t\tIOS7_Probe(\"screen before swap\", GetClientWidth(), GetClientHeight());\n"
+                  "\t\tIOS7_GLLog(\"IOS7GL frame %d: draws=%d drawErrors=%d\\n\", ios7Frame, ios7DrawCount, ios7DrawErrs);\n"
+                  "\t}\n\n\tSwap();\n"
+                  "\tIOS7_GLErr(\"Swap\");\n"
+                  "\tios7Frame++;\n\tios7DrawCount = 0;\n\tios7ProbeOn = (ios7Frame < 8 || ios7Frame % 300 == 0);\n"
+                  "\tSuper::Update();\n")
+
+          # --- the present step: what is drawn to the screen
+          GP = "source/common/rendering/gles/gles_postprocess.cpp"
+          sub(GP, "void FGLRenderer::DrawPresentTexture(const IntRect &box, bool applyGamma)\n{\n",
+                  "void FGLRenderer::DrawPresentTexture(const IntRect &box, bool applyGamma)\n{\n"
+                  "\tif (ios7ProbeOn) IOS7_GLLog(\"IOS7GL present: box=%d,%d %dx%d scene=%dx%d client=%dx%d linear=%d gamma=%d\\n\", (int)box.left, (int)box.top, (int)box.width, (int)box.height,\n"
+                  "\t\tmBuffers->GetWidth(), mBuffers->GetHeight(), framebuffer->GetClientWidth(), framebuffer->GetClientHeight(), (int)ViewportLinearScale(), (int)applyGamma);\n")
+          sub(GP, "\tRenderScreenQuad();\n}\n", "\tRenderScreenQuad();\n\tIOS7_GLErr(\"present quad\");\n}\n")
+
+          # --- draw calls: count them, report the first errors with what was drawn
+          GR = "source/common/rendering/gles/gles_renderstate.cpp"
+          sub(GR, "\tglDrawArrays(dt2gl[dt], index, count);\n",
+                  "\tglDrawArrays(dt2gl[dt], index, count);\n\tios7DrawCount++;\n"
+                  "\tif (ios7ProbeOn) { GLenum e = glGetError(); if (e && ios7DrawErrs++ < 30) IOS7_GLLog(\"IOS7GL draw error 0x%x: arrays mode=%d first=%d count=%d\\n\", (unsigned)e, dt, index, count); }\n")
+          sub(GR, "\tglDrawElements(dt2gl[dt], count, GL_UNSIGNED_INT, (void*)(intptr_t)(index * sizeof(uint32_t)));\n",
+                  "\tglDrawElements(dt2gl[dt], count, GL_UNSIGNED_INT, (void*)(intptr_t)(index * sizeof(uint32_t)));\n\tios7DrawCount++;\n"
+                  "\tif (ios7ProbeOn) { GLenum e = glGetError(); if (e && ios7DrawErrs++ < 30) IOS7_GLLog(\"IOS7GL draw error 0x%x: elements(uint) mode=%d first=%d count=%d\\n\", (unsigned)e, dt, index, count); }\n")
+
+          # --- textures: size, formats and the error of each of the first uploads (and of every failed one)
+          GT = "source/common/rendering/gles/gles_hwtexture.cpp"
+          sub(GT, "\tglTexImage2D(GL_TEXTURE_2D, 0, texformat, rw, rh, 0, sourcetype, GL_UNSIGNED_BYTE, buffer);\n",
+                  "\tglTexImage2D(GL_TEXTURE_2D, 0, texformat, rw, rh, 0, sourcetype, GL_UNSIGNED_BYTE, buffer);\n"
+                  "\t{\n\t\tstatic int ios7Tex = 0, ios7TexErr = 0;\n\t\tconst GLenum e = glGetError();\n"
+                  "\t\tconst int npot = ((rw & (rw - 1)) || (rh & (rh - 1))) ? 1 : 0;\n"
+                  "\t\tios7Tex++;\n"
+                  "\t\tif (ios7Tex <= 30 || (e && ios7TexErr++ < 60))\n"
+                  "\t\t\tIOS7_GLLog(\"IOS7GL texture #%d '%s' %dx%d npot=%d bytes=%d internal=0x%x source=0x%x mipmap=%d err=0x%x\\n\",\n"
+                  "\t\t\t\tios7Tex, name ? name : \"?\", rw, rh, npot, (int)glTextureBytes, (unsigned)texformat, (unsigned)sourcetype, (int)mipmap, (unsigned)e);\n\t}\n")
+          sub(GT, "glGenerateMipmap(GL_TEXTURE_2D);", "glGenerateMipmap(GL_TEXTURE_2D); IOS7_GLErr(\"glGenerateMipmap\");")
+
+          # --- render buffers: result of every storage allocation, every texture, every frame buffer
+          GB = "source/common/rendering/gles/gles_renderbuffers.cpp"
+          sub(GB, "\t\tglRenderbufferStorage(GL_RENDERBUFFER, format, width, height);\n",
+                  "\t\tglRenderbufferStorage(GL_RENDERBUFFER, format, width, height);\n"
+                  "\t\tIOS7_GLLog(\"IOS7GL renderbuffer '%s' format=0x%x %dx%d err=0x%x\\n\", name, (unsigned)format, width, height, (unsigned)glGetError());\n")
+          sub(GB, "\t\tglTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, dataformat, datatype, data);\n",
+                  "\t\tglTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, dataformat, datatype, data);\n"
+                  "\t\tIOS7_GLLog(\"IOS7GL texture '%s' %dx%d format=0x%x type=0x%x err=0x%x\\n\", name, width, height, (unsigned)format, (unsigned)datatype, (unsigned)glGetError());\n")
+          sub(GB, "\t\tif (result == GL_FRAMEBUFFER_COMPLETE)\n\t\t\treturn true;\n",
+                  "\t\tif (result == GL_FRAMEBUFFER_COMPLETE)\n\t\t{\n\t\t\tGLint b = 0;\n\t\t\tglGetIntegerv(GL_FRAMEBUFFER_BINDING, &b);\n"
+                  "\t\t\tIOS7_GLLog(\"IOS7GL framebuffer %d complete\\n\", (int)b);\n\t\t\treturn true;\n\t\t}\n")
+          sub(GB, "\t\tif (width != mWidth || height != mHeight )\n\t\t\tCreateScene(width, height);\n",
+                  "\t\tif (width != mWidth || height != mHeight )\n\t\t\tCreateScene(width, height);\n"
+                  "\t\tIOS7_GLLog(\"IOS7GL buffers: screen=%dx%d scene=%dx%d old=%dx%d\\n\", width, height, sceneWidth, sceneHeight, mWidth, mHeight);\n")
+
+          # --- shaders: anything the compiler says, even when they work
+          GH = "source/common/rendering/gles/gles_shader.cpp"
+          sub(GH, 'error << "Vertex shader:\\n" << buffer << "\\n";', 'IOS7_GLLog("IOS7GL shader %s vertex log: %.600s\\n", name, buffer); error << "Vertex shader:\\n" << buffer << "\\n";')
+          sub(GH, 'error << "Fragment shader:\\n" << buffer << "\\n";', 'IOS7_GLLog("IOS7GL shader %s fragment log: %.600s\\n", name, buffer); error << "Fragment shader:\\n" << buffer << "\\n";')
+          sub(GH, 'error << "Linking:\\n" << buffer << "\\n";', 'IOS7_GLLog("IOS7GL shader %s link log: %.600s\\n", name, buffer); error << "Linking:\\n" << buffer << "\\n";')
           PY
           python3 /tmp/fix32.py
 
